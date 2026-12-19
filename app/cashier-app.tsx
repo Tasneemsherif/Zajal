@@ -30,11 +30,11 @@ type Snapshot = {
     status: string;
     createdAt: string;
   }[];
-  viewer: { name: string; simulated: boolean; stage: string };
+  viewer: { name: string; simulated: boolean; stage: string; role: "owner" | "cashier" };
   updatedAt: string;
 };
 
-type Tab = "sell" | "stock" | "money" | "close";
+type Tab = "sell" | "stock" | "money" | "close" | "staff";
 
 const payLabel = { cash: "كاش", instapay: "إنستاباي", card: "كارت" } as const;
 
@@ -70,6 +70,8 @@ export function CashierApp() {
   const [adjustQty, setAdjustQty] = useState("");
   const [adjustNote, setAdjustNote] = useState("");
   const [receipt, setReceipt] = useState("");
+  const [staff, setStaff] = useState<{ id: number; email: string | null; role: "owner" | "cashier" }[]>([]);
+  const [staffEmail, setStaffEmail] = useState("");
 
   async function refresh() {
     const next = await api<Snapshot>("/api/snapshot");
@@ -83,6 +85,10 @@ export function CashierApp() {
       return Object.fromEntries(next.products.map((product) => [product.id, String(product.priceEgp)]));
     });
     setOpeningCash((current) => (current === "0" ? String(next.settings.openingCashEgp) : current));
+    if (next.viewer.role === "owner") {
+      const listed = await api<{ staff: { id: number; email: string | null; role: "owner" | "cashier" }[] }>("/api/staff");
+      setStaff(listed.staff);
+    }
     return next;
   }
 
@@ -235,6 +241,35 @@ export function CashierApp() {
     }
   }
 
+  async function addStaff() {
+    setBusy(true);
+    setError("");
+    try {
+      await api("/api/staff", { method: "POST", body: JSON.stringify({ email: staffEmail }) });
+      setStaffEmail("");
+      setNotice("الكاشير اتضاف. لازم يدخل بنفس الإيميل.");
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "الكاشير متضافش.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeStaff(id: number) {
+    setBusy(true);
+    setError("");
+    try {
+      await api("/api/staff", { method: "DELETE", body: JSON.stringify({ id }) });
+      setNotice("الكاشير اتمسح.");
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "الكاشير متمسحش.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function closeDay() {
     setBusy(true);
     setError("");
@@ -294,9 +329,10 @@ export function CashierApp() {
             ["stock", "الجرد والمخزون"],
             ["money", "الفواتير والفلوس"],
             ["close", "إقفال اليوم"],
+            ...(data?.viewer.role === "owner" ? [["staff", "فريق الكاشير"] as const] : []),
           ] as const
         ).map(([id, label]) => (
-          <button key={id} className={`tab ${tab === id ? "active" : ""}`} onClick={() => setTab(id)}>
+          <button key={id} className={`tab ${tab === id ? "active" : ""}`} onClick={() => setTab(id as Tab)}>
             {label}
           </button>
         ))}
@@ -536,6 +572,44 @@ export function CashierApp() {
           <button className="primary wide" disabled={busy || cashier.trim().length < 2} onClick={closeDay}>
             حفظ الإقفال
           </button>
+        </section>
+      ) : null}
+
+      {tab === "staff" && data?.viewer.role === "owner" ? (
+        <section className="card panel">
+          <h2>فريق الكاشير</h2>
+          <p className="muted">ضيفي إيميل كل كاشير. الحساب اللي مش في القائمة مش هيقدر يبيع ولا يشوف الفلوس.</p>
+          <label className="field">
+            إيميل الكاشير
+            <input value={staffEmail} onChange={(event) => setStaffEmail(event.target.value)} placeholder="name@example.com" />
+          </label>
+          <button className="primary wide" disabled={busy || staffEmail.trim().length < 5} onClick={addStaff}>
+            إضافة كاشير
+          </button>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>الإيميل</th>
+                <th>الدور</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {staff.map((member) => (
+                <tr key={member.id}>
+                  <td>{member.email || "صاحب الحساب"}</td>
+                  <td>{member.role === "owner" ? "صاحب الحساب" : "كاشير"}</td>
+                  <td>
+                    {member.role === "cashier" ? (
+                      <button className="ghost" disabled={busy} onClick={() => removeStaff(member.id)}>
+                        مسح
+                      </button>
+                    ) : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </section>
       ) : null}
     </main>

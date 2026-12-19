@@ -1,5 +1,6 @@
 import { requireViewer, refusePreviewWrite, json } from "@/lib/auth";
 import { openStock, PosError } from "@/lib/pos";
+import { requireOwner, requireStaff } from "@/lib/staff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -7,6 +8,10 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   const viewer = await requireViewer(request);
   if (viewer instanceof Response) return viewer;
+  const staff = await requireStaff(viewer);
+  if (staff instanceof Response) return staff;
+  const owner = requireOwner(staff.role);
+  if (owner) return owner;
   const blocked = refusePreviewWrite(viewer);
   if (blocked) return blocked;
   try {

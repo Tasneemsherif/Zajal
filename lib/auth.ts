@@ -6,6 +6,7 @@ export type Viewer = {
   email: string;
   stage: "production" | "preview";
   simulated: boolean;
+  appVisibility: "private" | "team" | "public";
 };
 
 export async function requireViewer(request: Request): Promise<Viewer | Response> {
@@ -23,6 +24,7 @@ export async function requireViewer(request: Request): Promise<Viewer | Response
     email: identity.email,
     stage: identity.stage === "preview" ? "preview" : "production",
     simulated: identity.simulated === true,
+    appVisibility: identity.appVisibility,
   };
 }
 

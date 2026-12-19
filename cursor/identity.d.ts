@@ -7,6 +7,7 @@ export type Identity =
       email: string;
       stage: "production" | "preview";
       simulated: boolean;
+      appVisibility: "private" | "team" | "public";
     }
   | { verified: false; reason: string };
 
