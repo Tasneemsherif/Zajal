@@ -72,8 +72,9 @@ export function CashierApp() {
   const [receipt, setReceipt] = useState("");
   const [staff, setStaff] = useState<{ id: number; email: string | null; role: "owner" | "cashier" }[]>([]);
   const [staffEmail, setStaffEmail] = useState("");
-  const [gate, setGate] = useState<"loading" | "setup" | "locked" | "open">("loading");
+  const [gate, setGate] = useState<"loading" | "setup" | "waiting" | "locked" | "open">("loading");
   const [code, setCode] = useState("");
+  const [secret, setSecret] = useState("");
 
   async function refresh() {
     const next = await api<Snapshot>("/api/snapshot");
@@ -100,8 +101,8 @@ export function CashierApp() {
     refresh()
       .then(() => setGate("open"))
       .catch(async () => {
-        const access = await fetch("/api/access").then((response) => response.json()).catch(() => ({ configured: false }));
-        setGate(access.configured ? "locked" : "setup");
+        const access = await fetch("/api/access").then((response) => response.json()).catch(() => ({ configured: false, setupReady: false }));
+        setGate(access.configured ? "locked" : access.setupReady ? "setup" : "waiting");
       });
   }, []);
 
@@ -311,8 +312,9 @@ export function CashierApp() {
     setBusy(true);
     setError("");
     try {
-      await api("/api/access", { method: "POST", body: JSON.stringify({ code }) });
+      await api("/api/access", { method: "POST", body: JSON.stringify({ code, secret }) });
       setCode("");
+      setSecret("");
       await refresh();
       setGate("open");
     } catch (err) {
@@ -332,15 +334,29 @@ export function CashierApp() {
           </div>
         </header>
         {gate === "loading" ? <div className="banner">بيفتح الكاشير...</div> : null}
+        {gate === "waiting" ? (
+          <div className="banner warn">تسجيل كود الكاشير مستني سر صاحبة الحساب. بعد ما السر يتسجل، ارجعي للصفحة دي.</div>
+        ) : null}
         {gate === "setup" || gate === "locked" ? (
           <section className="card panel">
             <h2>{gate === "setup" ? "تسجيل كود الكاشير" : "دخول الكاشير"}</h2>
             <p className="muted">
               {gate === "setup"
-                ? "اختاري كود من 6 حروف على الأقل. الكاشيرات هيدخلوا بنفس الكود، فاحفظيه ومتشاركيهوش برا الفريق."
+                ? "اكتبي سر صاحبة الحساب، وبعدين اختاري كود من 6 حروف على الأقل. الكاشيرات هيدخلوا بالكود ده."
                 : "اكتبي كود الكاشير اللي اتسجل قبل كده."}
             </p>
             {error ? <div className="banner bad">{error}</div> : null}
+            {gate === "setup" ? (
+              <label className="field">
+                سر صاحبة الحساب
+                <input
+                  value={secret}
+                  onChange={(event) => setSecret(event.target.value)}
+                  type="password"
+                  autoComplete="off"
+                />
+              </label>
+            ) : null}
             <label className="field">
               كود الكاشير
               <input
@@ -351,7 +367,11 @@ export function CashierApp() {
                 placeholder="6 حروف على الأقل"
               />
             </label>
-            <button className="primary wide" disabled={busy || code.trim().length < 6} onClick={submitCode}>
+            <button
+              className="primary wide"
+              disabled={busy || code.trim().length < 6 || (gate === "setup" && secret.trim().length < 1)}
+              onClick={submitCode}
+            >
               {gate === "setup" ? "حفظ الكود وفتح الكاشير" : "دخول"}
             </button>
           </section>

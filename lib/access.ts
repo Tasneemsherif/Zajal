@@ -57,11 +57,30 @@ export function cleanCode(value: unknown): string {
   return code;
 }
 
-export async function accessState(request: Request): Promise<{ configured: boolean; unlocked: boolean }> {
+function ownerSecret(): string {
+  const fromEnv = process.env.ADMIN_PASSWORD?.trim() ?? "";
+  if (fromEnv) return fromEnv;
+  // Local dev never receives the published secret. Production always sets CURSOR_APP_ID.
+  if ((process.env.CURSOR_APP_ID?.trim() ?? "") === "") return "local-cashier-setup";
+  return "";
+}
+
+function secretMatches(value: unknown): boolean {
+  const expected = ownerSecret();
+  if (!expected) return false;
+  const attempt = typeof value === "string" ? value : "";
+  const left = createHash("sha256").update(attempt).digest();
+  const right = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(left, right);
+}
+
+export async function accessState(
+  request: Request,
+): Promise<{ configured: boolean; unlocked: boolean; setupReady: boolean }> {
   const rows = await sql<{ code_hash: string }>("select code_hash from access_lock where id = 1");
   const configured = Boolean(rows[0]);
   const unlocked = configured && safeEqual(readCookie(request), cookieToken(rows[0].code_hash));
-  return { configured, unlocked };
+  return { configured, unlocked, setupReady: ownerSecret() !== "" };
 }
 
 type AttemptRow = {
@@ -116,11 +135,16 @@ async function clearClientFailures(tx: Queryable, key: string): Promise<void> {
   await tx.query("delete from access_attempts where client_key = $1", [key]);
 }
 
-export async function saveCode(codeValue: unknown, request: Request): Promise<string> {
+export async function saveCode(codeValue: unknown, secretValue: unknown, request: Request): Promise<string> {
+  if (!ownerSecret()) throw new AccessError("تسجيل الكود مستني سر صاحبة الحساب.");
   const code = cleanCode(codeValue);
   const key = clientKey(request);
-  return withTransaction(async (tx) => {
+  const token = await withTransaction(async (tx) => {
     await guardAttempts(tx, key);
+    if (!secretMatches(secretValue)) {
+      await recordFailure(tx, key);
+      return null;
+    }
     const existing = await tx.query<{ id: number }>("select id from access_lock where id = 1 for update");
     if (existing.rows[0]) throw new AccessError("الكود متسجل قبل كده.");
     const salt = randomBytes(16).toString("hex");
@@ -129,6 +153,8 @@ export async function saveCode(codeValue: unknown, request: Request): Promise<st
     await clearClientFailures(tx, key);
     return cookieToken(codeHash);
   });
+  if (!token) throw new AccessError("السر غلط.");
+  return token;
 }
 
 export async function unlockCode(codeValue: unknown, request: Request): Promise<string> {

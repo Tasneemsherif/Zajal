@@ -17,7 +17,9 @@ export async function POST(request: Request) {
     }
     const body = await request.json();
     const state = await accessState(request);
-    const token = state.configured ? await unlockCode(body.code, request) : await saveCode(body.code, request);
+    const token = state.configured
+      ? await unlockCode(body.code, request)
+      : await saveCode(body.code, body.secret, request);
     const response = json({ ok: true });
     response.headers.set("set-cookie", tillCookie(token, request));
     return response;
