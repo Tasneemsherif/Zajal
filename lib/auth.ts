@@ -4,6 +4,7 @@ export type Viewer = {
   sub: string;
   name: string;
   email: string;
+  emailVerified: boolean;
   stage: "production" | "preview";
   simulated: boolean;
   appVisibility: "private" | "team" | "public";
@@ -22,6 +23,7 @@ export async function requireViewer(request: Request): Promise<Viewer | Response
     sub: identity.sub,
     name: identity.name || identity.email || "كاشير",
     email: identity.email,
+    emailVerified: identity.emailVerified === true,
     stage: identity.stage === "preview" ? "preview" : "production",
     simulated: identity.simulated === true,
     appVisibility: identity.appVisibility,

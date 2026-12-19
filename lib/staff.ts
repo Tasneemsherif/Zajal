@@ -25,7 +25,7 @@ function canBootstrap(viewer: Viewer): boolean {
 }
 
 export async function requireStaff(viewer: Viewer): Promise<{ role: StaffRole } | Response> {
-  const email = normalizeEmail(viewer.email);
+  const email = viewer.emailVerified ? normalizeEmail(viewer.email) : "";
   const member = await withTransaction(async (tx) => {
     const existing = await tx.query<StaffRow>(
       `select id, email, viewer_sub, role from staff
@@ -51,7 +51,7 @@ export async function requireStaff(viewer: Viewer): Promise<{ role: StaffRole } 
           `insert into staff (email, viewer_sub, role)
            values ($1, $2, 'owner')
            returning id, email, viewer_sub, role`,
-          [email || null, viewer.sub],
+          [viewer.emailVerified ? email || null : null, viewer.sub],
         );
         return inserted.rows[0];
       } catch {

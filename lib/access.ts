@@ -1,12 +1,23 @@
-import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { sql } from "./db";
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { sql, withTransaction, type Queryable } from "./db";
 import { getIdentity } from "../cursor/identity.js";
 import { requireViewer, type Viewer } from "./auth";
 import { requireStaff, type StaffRole } from "./staff";
 
 const COOKIE = "zajal_till";
+const CLIENT_LIMIT = 5;
+const GLOBAL_LIMIT = 40;
+const LOCK_MS = 15 * 60 * 1000;
 
 export type TillUser = Viewer & { role: StaffRole; via: "identity" | "code" };
+
+export class AccessError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
 
 function hashCode(code: string, salt: string): string {
   return scryptSync(code, salt, 32).toString("hex");
@@ -31,10 +42,17 @@ function safeEqual(left: string, right: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+export function clientKey(request: Request): string {
+  const real = request.headers.get("x-real-ip")?.trim() ?? "";
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "";
+  const address = real || forwarded || "shared";
+  return createHash("sha256").update(address).digest("hex");
+}
+
 export function cleanCode(value: unknown): string {
   const code = typeof value === "string" ? value.trim() : "";
   if (code.length < 6 || code.length > 40) {
-    throw new Error("الكود لازم يكون من 6 لـ 40 حرف.");
+    throw new AccessError("الكود لازم يكون من 6 لـ 40 حرف.");
   }
   return code;
 }
@@ -46,30 +64,92 @@ export async function accessState(request: Request): Promise<{ configured: boole
   return { configured, unlocked };
 }
 
-export async function saveCode(codeValue: unknown): Promise<string> {
-  const code = cleanCode(codeValue);
-  const existing = await sql<{ id: number }>("select id from access_lock where id = 1");
-  if (existing[0]) throw new Error("الكود متسجل قبل كده.");
-  const salt = randomBytes(16).toString("hex");
-  const codeHash = hashCode(code, salt);
-  try {
-    await sql("insert into access_lock (id, salt, code_hash) values (1, $1, $2)", [salt, codeHash]);
-  } catch {
-    throw new Error("الكود متسجل قبل كده.");
-  }
-  return cookieToken(codeHash);
+type AttemptRow = {
+  client_key: string;
+  failed_count: number;
+  locked_until: string | Date | null;
+};
+
+function locked(row: AttemptRow | undefined): boolean {
+  if (!row?.locked_until) return false;
+  return new Date(row.locked_until).getTime() > Date.now();
 }
 
-export async function unlockCode(codeValue: unknown): Promise<string> {
-  const code = cleanCode(codeValue);
-  const rows = await sql<{ salt: string; code_hash: string }>("select salt, code_hash from access_lock where id = 1");
-  if (!rows[0]) throw new Error("لسه محدش سجل كود الكاشير.");
-  const attempt = hashCode(code, rows[0].salt);
-  if (!safeEqual(attempt, rows[0].code_hash)) {
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    throw new Error("الكود غلط.");
+async function guardAttempts(tx: Queryable, key: string): Promise<void> {
+  await tx.query("select id from access_guard where id = 1 for update");
+  const rows = await tx.query<AttemptRow>(
+    "select client_key, failed_count, locked_until from access_attempts where client_key = $1 or client_key = 'global'",
+    [key],
+  );
+  const client = rows.rows.find((row) => row.client_key === key);
+  const global = rows.rows.find((row) => row.client_key === "global");
+  if (locked(client) || locked(global)) {
+    throw new AccessError("محاولات كتير. استني شوية وجرّبي تاني.", 429);
   }
-  return cookieToken(rows[0].code_hash);
+}
+
+async function recordFailure(tx: Queryable, key: string): Promise<void> {
+  const until = new Date(Date.now() + LOCK_MS).toISOString();
+  for (const [attemptKey, limit] of [
+    [key, CLIENT_LIMIT],
+    ["global", GLOBAL_LIMIT],
+  ] as const) {
+    const rows = await tx.query<AttemptRow>(
+      `insert into access_attempts (client_key, failed_count, updated_at)
+       values ($1, 1, now())
+       on conflict (client_key) do update
+         set failed_count = access_attempts.failed_count + 1,
+             updated_at = now()
+       returning client_key, failed_count, locked_until`,
+      [attemptKey],
+    );
+    if ((rows.rows[0]?.failed_count ?? 0) >= limit) {
+      await tx.query("update access_attempts set locked_until = $2, failed_count = 0 where client_key = $1", [
+        attemptKey,
+        until,
+      ]);
+    }
+  }
+}
+
+async function clearClientFailures(tx: Queryable, key: string): Promise<void> {
+  await tx.query("delete from access_attempts where client_key = $1", [key]);
+}
+
+export async function saveCode(codeValue: unknown, request: Request): Promise<string> {
+  const code = cleanCode(codeValue);
+  const key = clientKey(request);
+  return withTransaction(async (tx) => {
+    await guardAttempts(tx, key);
+    const existing = await tx.query<{ id: number }>("select id from access_lock where id = 1 for update");
+    if (existing.rows[0]) throw new AccessError("الكود متسجل قبل كده.");
+    const salt = randomBytes(16).toString("hex");
+    const codeHash = hashCode(code, salt);
+    await tx.query("insert into access_lock (id, salt, code_hash) values (1, $1, $2)", [salt, codeHash]);
+    await clearClientFailures(tx, key);
+    return cookieToken(codeHash);
+  });
+}
+
+export async function unlockCode(codeValue: unknown, request: Request): Promise<string> {
+  const code = cleanCode(codeValue);
+  const key = clientKey(request);
+  const token = await withTransaction(async (tx) => {
+    await guardAttempts(tx, key);
+    const rows = await tx.query<{ salt: string; code_hash: string }>(
+      "select salt, code_hash from access_lock where id = 1",
+    );
+    if (!rows.rows[0]) throw new AccessError("لسه محدش سجل كود الكاشير.");
+    const attempt = hashCode(code, rows.rows[0].salt);
+    if (!safeEqual(attempt, rows.rows[0].code_hash)) {
+      await recordFailure(tx, key);
+      return null;
+    }
+    await clearClientFailures(tx, key);
+    return cookieToken(rows.rows[0].code_hash);
+  });
+  if (!token) throw new AccessError("الكود غلط.");
+  return token;
 }
 
 export function tillCookie(token: string, request: Request): string {
@@ -104,6 +184,7 @@ export async function requireTill(request: Request): Promise<TillUser | Response
     sub: "code",
     name: "كاشير",
     email: "",
+    emailVerified: false,
     stage: "production",
     simulated: false,
     appVisibility: "public",

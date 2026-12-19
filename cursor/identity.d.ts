@@ -5,6 +5,7 @@ export type Identity =
       kind: "person" | "key";
       name: string;
       email: string;
+      emailVerified: boolean;
       stage: "production" | "preview";
       simulated: boolean;
       appVisibility: "private" | "team" | "public";
