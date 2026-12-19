@@ -30,7 +30,7 @@ type Snapshot = {
     status: string;
     createdAt: string;
   }[];
-  viewer: { name: string; simulated: boolean; stage: string; role: "owner" | "cashier" };
+  viewer: { name: string; simulated: boolean; stage: string; role: "owner" | "cashier"; via: "identity" | "code" };
   updatedAt: string;
 };
 
@@ -72,6 +72,8 @@ export function CashierApp() {
   const [receipt, setReceipt] = useState("");
   const [staff, setStaff] = useState<{ id: number; email: string | null; role: "owner" | "cashier" }[]>([]);
   const [staffEmail, setStaffEmail] = useState("");
+  const [gate, setGate] = useState<"loading" | "setup" | "locked" | "open">("loading");
+  const [code, setCode] = useState("");
 
   async function refresh() {
     const next = await api<Snapshot>("/api/snapshot");
@@ -85,7 +87,7 @@ export function CashierApp() {
       return Object.fromEntries(next.products.map((product) => [product.id, String(product.priceEgp)]));
     });
     setOpeningCash((current) => (current === "0" ? String(next.settings.openingCashEgp) : current));
-    if (next.viewer.role === "owner") {
+    if (next.viewer.role === "owner" && next.viewer.via === "identity") {
       const listed = await api<{ staff: { id: number; email: string | null; role: "owner" | "cashier" }[] }>("/api/staff");
       setStaff(listed.staff);
     }
@@ -95,12 +97,21 @@ export function CashierApp() {
   useEffect(() => {
     const saved = localStorage.getItem("zajal-cashier");
     if (saved) setCashier(saved);
-    refresh().catch((err: Error) => setError(err.message));
+    refresh()
+      .then(() => setGate("open"))
+      .catch(async () => {
+        const access = await fetch("/api/access").then((response) => response.json()).catch(() => ({ configured: false }));
+        setGate(access.configured ? "locked" : "setup");
+      });
+  }, []);
+
+  useEffect(() => {
+    if (gate !== "open") return;
     const timer = setInterval(() => {
       refresh().catch(() => undefined);
     }, 2000);
     return () => clearInterval(timer);
-  }, []);
+  }, [gate]);
 
   useEffect(() => {
     if (cashier.trim()) localStorage.setItem("zajal-cashier", cashier.trim());
@@ -296,6 +307,59 @@ export function CashierApp() {
     }
   }
 
+  async function submitCode() {
+    setBusy(true);
+    setError("");
+    try {
+      await api("/api/access", { method: "POST", body: JSON.stringify({ code }) });
+      setCode("");
+      await refresh();
+      setGate("open");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "الكود متسجلش.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (gate !== "open") {
+    return (
+      <main className="shell">
+        <header className="top">
+          <div>
+            <h1 className="brand">كاشير زجل</h1>
+            <p className="sub">كل الأجهزة بتقرأ من نفس المخزون ونفس الفلوس.</p>
+          </div>
+        </header>
+        {gate === "loading" ? <div className="banner">بيفتح الكاشير...</div> : null}
+        {gate === "setup" || gate === "locked" ? (
+          <section className="card panel">
+            <h2>{gate === "setup" ? "تسجيل كود الكاشير" : "دخول الكاشير"}</h2>
+            <p className="muted">
+              {gate === "setup"
+                ? "اختاري كود من 6 حروف على الأقل. الكاشيرات هيدخلوا بنفس الكود، فاحفظيه ومتشاركيهوش برا الفريق."
+                : "اكتبي كود الكاشير اللي اتسجل قبل كده."}
+            </p>
+            {error ? <div className="banner bad">{error}</div> : null}
+            <label className="field">
+              كود الكاشير
+              <input
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+                type="password"
+                autoComplete="off"
+                placeholder="6 حروف على الأقل"
+              />
+            </label>
+            <button className="primary wide" disabled={busy || code.trim().length < 6} onClick={submitCode}>
+              {gate === "setup" ? "حفظ الكود وفتح الكاشير" : "دخول"}
+            </button>
+          </section>
+        ) : null}
+      </main>
+    );
+  }
+
   return (
     <main className="shell">
       <header className="top">
@@ -329,7 +393,7 @@ export function CashierApp() {
             ["stock", "الجرد والمخزون"],
             ["money", "الفواتير والفلوس"],
             ["close", "إقفال اليوم"],
-            ...(data?.viewer.role === "owner" ? [["staff", "فريق الكاشير"] as const] : []),
+            ...(data?.viewer.role === "owner" && data.viewer.via === "identity" ? [["staff", "فريق الكاشير"] as const] : []),
           ] as const
         ).map(([id, label]) => (
           <button key={id} className={`tab ${tab === id ? "active" : ""}`} onClick={() => setTab(id as Tab)}>

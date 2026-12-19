@@ -1,18 +1,22 @@
-import { requireViewer, json } from "@/lib/auth";
+import { json } from "@/lib/auth";
+import { requireTill } from "@/lib/access";
 import { snapshot } from "@/lib/pos";
-import { requireStaff } from "@/lib/staff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  const viewer = await requireViewer(request);
+  const viewer = await requireTill(request);
   if (viewer instanceof Response) return viewer;
-  const staff = await requireStaff(viewer);
-  if (staff instanceof Response) return staff;
   const data = await snapshot();
   return json({
     ...data,
-    viewer: { name: viewer.name, simulated: viewer.simulated, stage: viewer.stage, role: staff.role },
+    viewer: {
+      name: viewer.name,
+      simulated: viewer.simulated,
+      stage: viewer.stage,
+      role: viewer.role,
+      via: viewer.via,
+    },
   });
 }

@@ -1,15 +1,14 @@
-import { requireViewer, refusePreviewWrite, json } from "@/lib/auth";
-import { addCashier, listStaff, removeCashier, requireOwner, requireStaff } from "@/lib/staff";
+import { refusePreviewWrite, json } from "@/lib/auth";
+import { requireTill } from "@/lib/access";
+import { addCashier, listStaff, removeCashier, requireOwner } from "@/lib/staff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 async function owner(request: Request) {
-  const viewer = await requireViewer(request);
+  const viewer = await requireTill(request);
   if (viewer instanceof Response) return viewer;
-  const staff = await requireStaff(viewer);
-  if (staff instanceof Response) return staff;
-  const denied = requireOwner(staff.role);
+  const denied = requireOwner(viewer.role);
   if (denied) return denied;
   return viewer;
 }
