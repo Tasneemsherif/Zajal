@@ -1,4 +1,4 @@
-import { AccessError, adminCookie, adminUnlocked, clearAdminCookie, loginAdmin, requireTill } from "@/lib/access";
+import { AccessError, adminCookie, adminUnlocked, clearAdminCookie, loginAdmin, logoutAdmin, requireTill } from "@/lib/access";
 import { json } from "@/lib/auth";
 
 export const runtime = "nodejs";
@@ -8,7 +8,7 @@ export async function GET(request: Request) {
   const viewer = await requireTill(request);
   if (viewer instanceof Response) return viewer;
   const identityAdmin = viewer.via === "identity" && viewer.role === "owner";
-  return json({ admin: identityAdmin || adminUnlocked(request) });
+  return json({ admin: identityAdmin || (await adminUnlocked(request)) });
 }
 
 export async function POST(request: Request) {
@@ -29,6 +29,7 @@ export async function POST(request: Request) {
 export async function DELETE(request: Request) {
   const viewer = await requireTill(request);
   if (viewer instanceof Response) return viewer;
+  await logoutAdmin(request);
   const response = json({ admin: false });
   response.headers.set("set-cookie", clearAdminCookie(request));
   return response;

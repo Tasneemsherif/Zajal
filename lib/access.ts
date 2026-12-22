@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { sql, withTransaction, type Queryable } from "./db";
 import { getIdentity } from "../cursor/identity.js";
 import { requireViewer, type Viewer } from "./auth";
@@ -7,8 +7,8 @@ import { requireStaff, type StaffRole } from "./staff";
 const COOKIE = "zajal_till";
 const ADMIN_COOKIE = "zajal_admin";
 const CLIENT_LIMIT = 5;
-const GLOBAL_LIMIT = 40;
 const LOCK_MS = 15 * 60 * 1000;
+const SESSION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type TillUser = Viewer & { role: StaffRole; via: "identity" | "code" };
 
@@ -24,8 +24,8 @@ function hashCode(code: string, salt: string): string {
   return scryptSync(code, salt, 32).toString("hex");
 }
 
-function cookieToken(codeHash: string): string {
-  return createHmac("sha256", codeHash).update("zajal-till").digest("hex");
+function hashToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
 }
 
 function readCookie(request: Request, cookieName = COOKIE): string {
@@ -37,15 +37,31 @@ function readCookie(request: Request, cookieName = COOKIE): string {
   return "";
 }
 
-function adminToken(): string {
-  const secret = ownerSecret();
-  if (!secret) return "";
-  return createHmac("sha256", secret).update("zajal-admin").digest("hex");
+async function sessionValid(request: Request, kind: "till" | "admin"): Promise<boolean> {
+  const token = readCookie(request, kind === "admin" ? ADMIN_COOKIE : COOKIE);
+  if (!/^[a-f0-9]{64}$/.test(token)) return false;
+  const rows = await sql<{ token_hash: string }>(
+    `select token_hash from till_sessions
+     where token_hash = $1 and kind = $2 and expires_at > now()`,
+    [hashToken(token), kind],
+  );
+  return Boolean(rows[0]);
 }
 
-export function adminUnlocked(request: Request): boolean {
-  const token = adminToken();
-  return token !== "" && safeEqual(readCookie(request, ADMIN_COOKIE), token);
+async function createSession(tx: Queryable, kind: "till" | "admin"): Promise<string> {
+  await tx.query("delete from till_sessions where expires_at <= now()");
+  const token = randomBytes(32).toString("hex");
+  const expires = new Date(Date.now() + SESSION_MS).toISOString();
+  await tx.query("insert into till_sessions (token_hash, kind, expires_at) values ($1, $2, $3)", [
+    hashToken(token),
+    kind,
+    expires,
+  ]);
+  return token;
+}
+
+export async function adminUnlocked(request: Request): Promise<boolean> {
+  return sessionValid(request, "admin");
 }
 
 export async function isAdmin(request: Request, viewer: TillUser): Promise<boolean> {
@@ -75,11 +91,7 @@ export function cleanCode(value: unknown): string {
 }
 
 function ownerSecret(): string {
-  const fromEnv = process.env.ADMIN_PASSWORD?.trim() ?? "";
-  if (fromEnv) return fromEnv;
-  // Local dev never receives the published secret. Production always sets CURSOR_APP_ID.
-  if ((process.env.CURSOR_APP_ID?.trim() ?? "") === "") return "local-cashier-setup";
-  return "";
+  return process.env.ADMIN_PASSWORD?.trim() ?? "";
 }
 
 function secretMatches(value: unknown): boolean {
@@ -96,7 +108,7 @@ export async function accessState(
 ): Promise<{ configured: boolean; unlocked: boolean; setupReady: boolean }> {
   const rows = await sql<{ code_hash: string }>("select code_hash from access_lock where id = 1");
   const configured = Boolean(rows[0]);
-  const unlocked = configured && safeEqual(readCookie(request), cookieToken(rows[0].code_hash));
+  const unlocked = configured && (await sessionValid(request, "till"));
   return { configured, unlocked, setupReady: ownerSecret() !== "" };
 }
 
@@ -114,37 +126,27 @@ function locked(row: AttemptRow | undefined): boolean {
 async function guardAttempts(tx: Queryable, key: string): Promise<void> {
   await tx.query("select id from access_guard where id = 1 for update");
   const rows = await tx.query<AttemptRow>(
-    "select client_key, failed_count, locked_until from access_attempts where client_key = $1 or client_key = 'global'",
+    "select client_key, failed_count, locked_until from access_attempts where client_key = $1",
     [key],
   );
-  const client = rows.rows.find((row) => row.client_key === key);
-  const global = rows.rows.find((row) => row.client_key === "global");
-  if (locked(client) || locked(global)) {
+  if (locked(rows.rows[0])) {
     throw new AccessError("محاولات كتير. استني شوية وجرّبي تاني.", 429);
   }
 }
 
 async function recordFailure(tx: Queryable, key: string): Promise<void> {
   const until = new Date(Date.now() + LOCK_MS).toISOString();
-  for (const [attemptKey, limit] of [
-    [key, CLIENT_LIMIT],
-    ["global", GLOBAL_LIMIT],
-  ] as const) {
-    const rows = await tx.query<AttemptRow>(
-      `insert into access_attempts (client_key, failed_count, updated_at)
-       values ($1, 1, now())
-       on conflict (client_key) do update
-         set failed_count = access_attempts.failed_count + 1,
-             updated_at = now()
-       returning client_key, failed_count, locked_until`,
-      [attemptKey],
-    );
-    if ((rows.rows[0]?.failed_count ?? 0) >= limit) {
-      await tx.query("update access_attempts set locked_until = $2, failed_count = 0 where client_key = $1", [
-        attemptKey,
-        until,
-      ]);
-    }
+  const rows = await tx.query<AttemptRow>(
+    `insert into access_attempts (client_key, failed_count, updated_at)
+     values ($1, 1, now())
+     on conflict (client_key) do update
+       set failed_count = access_attempts.failed_count + 1,
+           updated_at = now()
+     returning client_key, failed_count, locked_until`,
+    [key],
+  );
+  if ((rows.rows[0]?.failed_count ?? 0) >= CLIENT_LIMIT) {
+    await tx.query("update access_attempts set locked_until = $2, failed_count = 0 where client_key = $1", [key, until]);
   }
 }
 
@@ -168,7 +170,7 @@ export async function saveCode(codeValue: unknown, secretValue: unknown, request
     const codeHash = hashCode(code, salt);
     await tx.query("insert into access_lock (id, salt, code_hash) values (1, $1, $2)", [salt, codeHash]);
     await clearClientFailures(tx, key);
-    return cookieToken(codeHash);
+    return createSession(tx, "till");
   });
   if (!token) throw new AccessError("السر غلط.");
   return token;
@@ -189,7 +191,7 @@ export async function unlockCode(codeValue: unknown, request: Request): Promise<
       return null;
     }
     await clearClientFailures(tx, key);
-    return cookieToken(rows.rows[0].code_hash);
+    return createSession(tx, "till");
   });
   if (!token) throw new AccessError("الكود غلط.");
   return token;
@@ -205,10 +207,16 @@ export async function loginAdmin(secretValue: unknown, request: Request): Promis
       return null;
     }
     await clearClientFailures(tx, key);
-    return adminToken();
+    return createSession(tx, "admin");
   });
   if (!token) throw new AccessError("سر الأدمن غلط.");
   return token;
+}
+
+export async function logoutAdmin(request: Request): Promise<void> {
+  const token = readCookie(request, ADMIN_COOKIE);
+  if (!/^[a-f0-9]{64}$/.test(token)) return;
+  await sql("delete from till_sessions where token_hash = $1 and kind = 'admin'", [hashToken(token)]);
 }
 
 export function tillCookie(token: string, request: Request): string {
