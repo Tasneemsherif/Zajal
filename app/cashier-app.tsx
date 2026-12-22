@@ -30,11 +30,18 @@ type Snapshot = {
     status: string;
     createdAt: string;
   }[];
-  viewer: { name: string; simulated: boolean; stage: string; role: "owner" | "cashier"; via: "identity" | "code" };
+  viewer: {
+    name: string;
+    simulated: boolean;
+    stage: string;
+    role: "owner" | "cashier";
+    via: "identity" | "code";
+    admin: boolean;
+  };
   updatedAt: string;
 };
 
-type Tab = "sell" | "stock" | "money" | "close" | "staff";
+type Tab = "sell" | "stock" | "money" | "close" | "staff" | "admin";
 
 const payLabel = { cash: "كاش", instapay: "إنستاباي", card: "كارت" } as const;
 
@@ -75,17 +82,37 @@ export function CashierApp() {
   const [gate, setGate] = useState<"loading" | "setup" | "waiting" | "locked" | "open">("loading");
   const [code, setCode] = useState("");
   const [secret, setSecret] = useState("");
+  const [adminSecret, setAdminSecret] = useState("");
+  const [priceDrafts, setPriceDrafts] = useState<Record<number, string>>({});
+  const [newNameAr, setNewNameAr] = useState("");
+  const [newNameEn, setNewNameEn] = useState("");
+  const [newPrice, setNewPrice] = useState("");
+  const [newStock, setNewStock] = useState("0");
+  const [newKind, setNewKind] = useState<"perfume" | "addon">("perfume");
 
   async function refresh() {
     const next = await api<Snapshot>("/api/snapshot");
     setData(next);
     setCounts((current) => {
-      if (Object.keys(current).length) return current;
-      return Object.fromEntries(next.products.map((product) => [product.id, String(product.stock)]));
+      const nextCounts = { ...current };
+      for (const product of next.products) {
+        if (nextCounts[product.id] === undefined) nextCounts[product.id] = String(product.stock);
+      }
+      return nextCounts;
     });
     setPrices((current) => {
-      if (Object.keys(current).length) return current;
-      return Object.fromEntries(next.products.map((product) => [product.id, String(product.priceEgp)]));
+      const nextPrices = { ...current };
+      for (const product of next.products) {
+        if (nextPrices[product.id] === undefined) nextPrices[product.id] = String(product.priceEgp);
+      }
+      return nextPrices;
+    });
+    setPriceDrafts((current) => {
+      const nextDrafts = { ...current };
+      for (const product of next.products) {
+        if (nextDrafts[product.id] === undefined) nextDrafts[product.id] = String(product.priceEgp);
+      }
+      return nextDrafts;
     });
     setOpeningCash((current) => (current === "0" ? String(next.settings.openingCashEgp) : current));
     if (next.viewer.role === "owner" && next.viewer.via === "identity") {
@@ -308,6 +335,85 @@ export function CashierApp() {
     }
   }
 
+  async function loginAdmin() {
+    setBusy(true);
+    setError("");
+    try {
+      await api("/api/admin", { method: "POST", body: JSON.stringify({ secret: adminSecret }) });
+      setAdminSecret("");
+      await refresh();
+      setNotice("دخلتي كأدمن. تقدري تغيّري الأسعار وتضيفي أصناف.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "دخول الأدمن متسجلش.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function logoutAdmin() {
+    setBusy(true);
+    setError("");
+    try {
+      await api("/api/admin", { method: "DELETE" });
+      await refresh();
+      setNotice("خرجتي من الأدمن.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "الخروج متسجلش.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function savePrice(productId: number) {
+    setBusy(true);
+    setError("");
+    try {
+      await api("/api/products/price", {
+        method: "POST",
+        body: JSON.stringify({ productId, priceEgp: Number(priceDrafts[productId] ?? 0) }),
+      });
+      setNotice("السعر اتغير.");
+      setPriceDrafts((current) => {
+        const next = { ...current };
+        delete next[productId];
+        return next;
+      });
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "السعر متغيرش.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function createProduct() {
+    setBusy(true);
+    setError("");
+    try {
+      await api("/api/products", {
+        method: "POST",
+        body: JSON.stringify({
+          nameAr: newNameAr,
+          nameEn: newNameEn,
+          priceEgp: Number(newPrice),
+          stock: Number(newStock),
+          kind: newKind,
+          cashierLabel: cashier,
+        }),
+      });
+      setNewNameAr("");
+      setNewNameEn("");
+      setNewPrice("");
+      setNewStock("0");
+      setNotice("الصنف اتضاف.");
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "الصنف متضافش.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function submitCode() {
     setBusy(true);
     setError("");
@@ -414,6 +520,7 @@ export function CashierApp() {
             ["money", "الفواتير والفلوس"],
             ["close", "إقفال اليوم"],
             ...(data?.viewer.role === "owner" && data.viewer.via === "identity" ? [["staff", "فريق الكاشير"] as const] : []),
+            ["admin", "الأدمن"],
           ] as const
         ).map(([id, label]) => (
           <button key={id} className={`tab ${tab === id ? "active" : ""}`} onClick={() => setTab(id as Tab)}>
@@ -518,7 +625,7 @@ export function CashierApp() {
                 <tr key={product.id}>
                   <td>{product.nameAr}</td>
                   <td>
-                    {data?.settings.stockOpened ? (
+                    {data?.settings.stockOpened || !data?.viewer.admin ? (
                       egp(product.priceEgp)
                     ) : (
                       <input
@@ -694,6 +801,95 @@ export function CashierApp() {
               ))}
             </tbody>
           </table>
+        </section>
+      ) : null}
+
+      {tab === "admin" ? (
+        <section className="card panel">
+          <h2>الأدمن</h2>
+          {!data?.viewer.admin ? (
+            <div>
+              <p className="muted">اكتبي سر صاحبة الحساب. بعدها تقدري تغيّري الأسعار وتضيفي أصناف.</p>
+              <label className="field">
+                سر الأدمن
+                <input
+                  value={adminSecret}
+                  onChange={(event) => setAdminSecret(event.target.value)}
+                  type="password"
+                  autoComplete="off"
+                />
+              </label>
+              <button className="primary wide" disabled={busy || adminSecret.trim().length < 1} onClick={loginAdmin}>
+                دخول الأدمن
+              </button>
+            </div>
+          ) : (
+            <div>
+              <p className="muted">تغيير السعر بيسري على البيع الجديد. الفواتير القديمة بتفضل بسعرها.</p>
+              {data.viewer.via === "code" ? (
+                <button className="ghost wide" disabled={busy} onClick={logoutAdmin}>
+                  خروج الأدمن
+                </button>
+              ) : null}
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>الصنف</th>
+                    <th>السعر</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {products.map((product) => (
+                    <tr key={product.id}>
+                      <td>{product.nameAr}</td>
+                      <td>
+                        <input
+                          value={priceDrafts[product.id] ?? String(product.priceEgp)}
+                          onChange={(event) =>
+                            setPriceDrafts((current) => ({ ...current, [product.id]: event.target.value }))
+                          }
+                          inputMode="numeric"
+                        />
+                      </td>
+                      <td>
+                        <button className="ghost" disabled={busy} onClick={() => savePrice(product.id)}>
+                          حفظ السعر
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <h2>إضافة صنف</h2>
+              <label className="field">
+                الاسم العربي
+                <input value={newNameAr} onChange={(event) => setNewNameAr(event.target.value)} />
+              </label>
+              <label className="field">
+                الاسم الإنجليزي
+                <input value={newNameEn} onChange={(event) => setNewNameEn(event.target.value)} />
+              </label>
+              <label className="field">
+                السعر
+                <input value={newPrice} onChange={(event) => setNewPrice(event.target.value)} inputMode="numeric" />
+              </label>
+              <label className="field">
+                الكمية
+                <input value={newStock} onChange={(event) => setNewStock(event.target.value)} inputMode="numeric" />
+              </label>
+              <label className="field">
+                النوع
+                <select value={newKind} onChange={(event) => setNewKind(event.target.value === "addon" ? "addon" : "perfume")}>
+                  <option value="perfume">عطر</option>
+                  <option value="addon">إضافة</option>
+                </select>
+              </label>
+              <button className="primary wide" disabled={busy} onClick={createProduct}>
+                إضافة الصنف
+              </button>
+            </div>
+          )}
         </section>
       ) : null}
     </main>

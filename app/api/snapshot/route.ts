@@ -1,5 +1,5 @@
 import { json } from "@/lib/auth";
-import { requireTill } from "@/lib/access";
+import { isAdmin, requireTill } from "@/lib/access";
 import { snapshot } from "@/lib/pos";
 
 export const runtime = "nodejs";
@@ -17,6 +17,7 @@ export async function GET(request: Request) {
       stage: viewer.stage,
       role: viewer.role,
       via: viewer.via,
+      admin: await isAdmin(request, viewer),
     },
   });
 }

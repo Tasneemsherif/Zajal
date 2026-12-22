@@ -292,6 +292,7 @@ export async function openStock(input: {
   openingCashEgp: unknown;
   counts: unknown;
   prices: unknown;
+  allowPriceChange?: boolean;
 }) {
   const label = cleanLabel(input.cashierLabel);
   const openingCash = asInt(input.openingCashEgp);
@@ -333,7 +334,7 @@ export async function openStock(input: {
         throw new PosError(`ناقص عدّ أو سعر ${product.name_ar}.`);
       }
       const qty = countById.get(product.id)!;
-      const price = priceById.get(product.id)!;
+      const price = input.allowPriceChange ? priceById.get(product.id)! : product.price_egp;
       await tx.query("update products set stock = $2, price_egp = $3 where id = $1", [product.id, qty, price]);
       await tx.query(
         `insert into stock_movements (product_id, delta, reason, note, actor_label)
@@ -349,6 +350,82 @@ export async function openStock(input: {
       [openingCash],
     );
     return { ok: true };
+  });
+}
+
+function cleanName(value: unknown, label: string): string {
+  const name = typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
+  if (name.length < 2 || name.length > 60) throw new PosError(`${label} لازم يكون من حرفين لـ 60 حرف.`);
+  return name;
+}
+
+function slugFrom(nameEn: string): string {
+  const slug = nameEn
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return slug || "item";
+}
+
+export async function updatePrice(input: { productId: unknown; priceEgp: unknown }) {
+  const productId = asInt(input.productId);
+  const price = asInt(input.priceEgp);
+  if (productId <= 0) throw new PosError("الصنف مش موجود.", 404);
+  if (price < 0 || price > 100000) throw new PosError("السعر غير صحيح.");
+  const rows = await sql<{ id: number }>(
+    "update products set price_egp = $2 where id = $1 returning id",
+    [productId, price],
+  );
+  if (!rows[0]) throw new PosError("الصنف مش موجود.", 404);
+  return { ok: true, priceEgp: price };
+}
+
+export async function addProduct(input: {
+  nameAr: unknown;
+  nameEn: unknown;
+  priceEgp: unknown;
+  stock: unknown;
+  kind: unknown;
+  cashierLabel: unknown;
+}) {
+  const nameAr = cleanName(input.nameAr, "الاسم العربي");
+  const nameEn = cleanName(input.nameEn, "الاسم الإنجليزي");
+  const price = asInt(input.priceEgp);
+  const stock = asInt(input.stock);
+  const kind = input.kind === "addon" ? "addon" : input.kind === "perfume" ? "perfume" : "";
+  const rawLabel = typeof input.cashierLabel === "string" ? input.cashierLabel.trim() : "";
+  const label = rawLabel.length >= 2 ? cleanLabel(rawLabel) : "أدمن";
+  if (!kind) throw new PosError("اختاري نوع الصنف.");
+  if (price < 0 || price > 100000) throw new PosError("السعر غير صحيح.");
+  if (stock < 0 || stock > 100000) throw new PosError("كمية المخزون غير صحيحة.");
+
+  return withTransaction(async (tx) => {
+    const base = slugFrom(nameEn);
+    let slug = base;
+    for (let n = 2; n < 50; n += 1) {
+      const existing = await tx.query<{ id: number }>("select id from products where slug = $1", [slug]);
+      if (!existing.rows[0]) break;
+      slug = `${base}-${n}`;
+    }
+    const taken = await tx.query<{ id: number }>("select id from products where slug = $1", [slug]);
+    if (taken.rows[0]) throw new PosError("في صنف بنفس الاسم الإنجليزي.");
+    const order = await tx.query<{ n: number }>("select coalesce(max(sort_order), 0) + 1 as n from products");
+    const inserted = await tx.query<ProductRow>(
+      `insert into products (slug, name_ar, name_en, price_egp, stock, kind, sort_order)
+       values ($1, $2, $3, $4, $5, $6, $7)
+       returning id, slug, name_ar, name_en, price_egp, stock, kind`,
+      [slug, nameAr, nameEn, price, stock, kind, order.rows[0]?.n ?? 1],
+    );
+    const product = inserted.rows[0];
+    if (stock > 0) {
+      await tx.query(
+        `insert into stock_movements (product_id, delta, reason, note, actor_label)
+         values ($1, $2, 'adjust', 'إضافة صنف جديد', $3)`,
+        [product.id, stock, label],
+      );
+    }
+    return mapProduct(product);
   });
 }
 

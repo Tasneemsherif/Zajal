@@ -5,6 +5,7 @@ import { requireViewer, type Viewer } from "./auth";
 import { requireStaff, type StaffRole } from "./staff";
 
 const COOKIE = "zajal_till";
+const ADMIN_COOKIE = "zajal_admin";
 const CLIENT_LIMIT = 5;
 const GLOBAL_LIMIT = 40;
 const LOCK_MS = 15 * 60 * 1000;
@@ -27,13 +28,29 @@ function cookieToken(codeHash: string): string {
   return createHmac("sha256", codeHash).update("zajal-till").digest("hex");
 }
 
-function readCookie(request: Request): string {
+function readCookie(request: Request, cookieName = COOKIE): string {
   const header = request.headers.get("cookie") ?? "";
   for (const part of header.split(";")) {
     const [name, ...rest] = part.trim().split("=");
-    if (name === COOKIE) return rest.join("=");
+    if (name === cookieName) return rest.join("=");
   }
   return "";
+}
+
+function adminToken(): string {
+  const secret = ownerSecret();
+  if (!secret) return "";
+  return createHmac("sha256", secret).update("zajal-admin").digest("hex");
+}
+
+export function adminUnlocked(request: Request): boolean {
+  const token = adminToken();
+  return token !== "" && safeEqual(readCookie(request, ADMIN_COOKIE), token);
+}
+
+export async function isAdmin(request: Request, viewer: TillUser): Promise<boolean> {
+  if (viewer.via === "identity" && viewer.role === "owner") return true;
+  return adminUnlocked(request);
 }
 
 function safeEqual(left: string, right: string): boolean {
@@ -178,9 +195,45 @@ export async function unlockCode(codeValue: unknown, request: Request): Promise<
   return token;
 }
 
+export async function loginAdmin(secretValue: unknown, request: Request): Promise<string> {
+  if (!ownerSecret()) throw new AccessError("سر الأدمن لسه مش متسجل.");
+  const key = createHash("sha256").update(`admin:${clientKey(request)}`).digest("hex");
+  const token = await withTransaction(async (tx) => {
+    await guardAttempts(tx, key);
+    if (!secretMatches(secretValue)) {
+      await recordFailure(tx, key);
+      return null;
+    }
+    await clearClientFailures(tx, key);
+    return adminToken();
+  });
+  if (!token) throw new AccessError("سر الأدمن غلط.");
+  return token;
+}
+
 export function tillCookie(token: string, request: Request): string {
   const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
   return `${COOKIE}=${token}; Path=/; HttpOnly${secure}; SameSite=Lax; Max-Age=604800`;
+}
+
+export function adminCookie(token: string, request: Request): string {
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${ADMIN_COOKIE}=${token}; Path=/; HttpOnly${secure}; SameSite=Lax; Max-Age=604800`;
+}
+
+export function clearAdminCookie(request: Request): string {
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${ADMIN_COOKIE}=; Path=/; HttpOnly${secure}; SameSite=Lax; Max-Age=0`;
+}
+
+export async function requireAdmin(request: Request): Promise<TillUser | Response> {
+  const viewer = await requireTill(request);
+  if (viewer instanceof Response) return viewer;
+  if (await isAdmin(request, viewer)) return viewer;
+  return Response.json(
+    { error: "التعديل ده لأكونت الأدمن بس." },
+    { status: 403, headers: { "cache-control": "private, no-store" } },
+  );
 }
 
 export async function requireTill(request: Request): Promise<TillUser | Response> {

@@ -1,5 +1,5 @@
 import { refusePreviewWrite, json } from "@/lib/auth";
-import { requireTill } from "@/lib/access";
+import { isAdmin, requireTill } from "@/lib/access";
 import { openStock, PosError } from "@/lib/pos";
 import { requireOwner } from "@/lib/staff";
 
@@ -15,7 +15,7 @@ export async function POST(request: Request) {
   if (blocked) return blocked;
   try {
     const body = await request.json();
-    return json(await openStock(body));
+    return json(await openStock({ ...body, allowPriceChange: await isAdmin(request, viewer) }));
   } catch (error) {
     if (error instanceof PosError) return json({ error: error.message }, error.status);
     console.error(error);
