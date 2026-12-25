@@ -70,7 +70,9 @@ function mapVariant(row: VariantRow): Variant {
 
 function mapProduct(row: ProductRow, variants: Variant[]): Product {
   const stock = variants.reduce((sum, variant) => sum + variant.stock, 0);
-  const priceEgp = variants.length ? Math.min(...variants.map((variant) => variant.priceEgp)) : row.price_egp;
+  const sellable = variants.filter((variant) => variant.stock > 0);
+  const priced = sellable.length ? sellable : variants;
+  const priceEgp = priced.length ? Math.min(...priced.map((variant) => variant.priceEgp)) : row.price_egp;
   return {
     id: row.id,
     slug: row.slug,
