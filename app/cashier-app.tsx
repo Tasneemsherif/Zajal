@@ -2,6 +2,14 @@
 
 import { useEffect, useMemo, useState } from "react";
 
+type Variant = {
+  id: number;
+  productId: number;
+  sizeLabel: string;
+  priceEgp: number;
+  stock: number;
+};
+
 type Product = {
   id: number;
   slug: string;
@@ -10,11 +18,12 @@ type Product = {
   priceEgp: number;
   stock: number;
   kind: "perfume" | "addon";
+  variants: Variant[];
 };
 
 type Snapshot = {
   products: Product[];
-  settings: { openingCashEgp: number; stockOpened: boolean; pricesConfirmed: boolean };
+  settings: { openingCashEgp: number; stockOpened: boolean; pricesConfirmed: boolean; sizesCounted: boolean };
   money: {
     openingCashEgp: number;
     paid: { cash: number; instapay: number; card: number; count: number };
@@ -49,6 +58,14 @@ function egp(value: number) {
   return `${value.toLocaleString("ar-EG")} ج.م`;
 }
 
+function itemName(product: Product, variant: Variant) {
+  return variant.sizeLabel === "قطعة" ? product.nameAr : `${product.nameAr} · ${variant.sizeLabel}`;
+}
+
+function plain(value: string) {
+  return value.replace(/[\u064B-\u065F\u0670]/g, "").toLowerCase();
+}
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -69,6 +86,7 @@ export function CashierApp() {
   const [pay, setPay] = useState<"cash" | "instapay" | "card">("cash");
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState("");
+  const [picking, setPicking] = useState<Product | null>(null);
   const [openingCash, setOpeningCash] = useState("0");
   const [counts, setCounts] = useState<Record<number, string>>({});
   const [prices, setPrices] = useState<Record<number, string>>({});
@@ -93,24 +111,25 @@ export function CashierApp() {
   async function refresh() {
     const next = await api<Snapshot>("/api/snapshot");
     setData(next);
+    const variants = next.products.flatMap((product) => product.variants);
     setCounts((current) => {
       const nextCounts = { ...current };
-      for (const product of next.products) {
-        if (nextCounts[product.id] === undefined) nextCounts[product.id] = String(product.stock);
+      for (const variant of variants) {
+        if (nextCounts[variant.id] === undefined) nextCounts[variant.id] = String(variant.stock);
       }
       return nextCounts;
     });
     setPrices((current) => {
       const nextPrices = { ...current };
-      for (const product of next.products) {
-        if (nextPrices[product.id] === undefined) nextPrices[product.id] = String(product.priceEgp);
+      for (const variant of variants) {
+        if (nextPrices[variant.id] === undefined) nextPrices[variant.id] = String(variant.priceEgp);
       }
       return nextPrices;
     });
     setPriceDrafts((current) => {
       const nextDrafts = { ...current };
-      for (const product of next.products) {
-        if (nextDrafts[product.id] === undefined) nextDrafts[product.id] = String(product.priceEgp);
+      for (const variant of variants) {
+        if (nextDrafts[variant.id] === undefined) nextDrafts[variant.id] = String(variant.priceEgp);
       }
       return nextDrafts;
     });
@@ -146,44 +165,68 @@ export function CashierApp() {
   }, [cashier]);
 
   const products = data?.products ?? [];
+  const catalog = products.flatMap((product) => product.variants.map((variant) => ({ product, variant })));
+  const counting = !data?.settings.stockOpened || !data?.settings.sizesCounted;
   const visible = products.filter((product) => {
     const q = query.trim();
     if (!q) return true;
-    return product.nameAr.includes(q) || product.nameEn.toLowerCase().includes(q.toLowerCase());
+    return plain(product.nameAr).includes(plain(q)) || plain(product.nameEn).includes(plain(q));
   });
 
   const lines = useMemo(
     () =>
       Object.entries(cart)
         .map(([id, qty]) => {
-          const product = products.find((item) => item.id === Number(id));
-          return product ? { product, qty } : null;
+          const variantId = Number(id);
+          for (const product of products) {
+            const variant = product.variants.find((item) => item.id === variantId);
+            if (variant) return { product, variant, qty };
+          }
+          return null;
         })
-        .filter((line): line is { product: Product; qty: number } => Boolean(line)),
+        .filter((line): line is { product: Product; variant: Variant; qty: number } => Boolean(line)),
     [cart, products],
   );
-  const total = lines.reduce((sum, line) => sum + line.product.priceEgp * line.qty, 0);
+  const total = lines.reduce((sum, line) => sum + line.variant.priceEgp * line.qty, 0);
 
-  function add(product: Product) {
+  function addVariant(variant: Variant) {
     setError("");
     setCart((current) => {
-      const nextQty = (current[product.id] ?? 0) + 1;
-      if (nextQty > product.stock) return current;
-      return { ...current, [product.id]: nextQty };
+      const nextQty = (current[variant.id] ?? 0) + 1;
+      if (nextQty > variant.stock) return current;
+      return { ...current, [variant.id]: nextQty };
     });
+    setPicking(null);
   }
 
-  function changeQty(productId: number, qty: number) {
+  function chooseProduct(product: Product) {
+    setError("");
+    if (product.variants.length === 1) {
+      addVariant(product.variants[0]);
+      return;
+    }
+    setPicking(product);
+  }
+
+  function changeQty(variantId: number, qty: number) {
     setCart((current) => {
       const next = { ...current };
-      if (qty <= 0) delete next[productId];
-      else next[productId] = qty;
+      if (qty <= 0) delete next[variantId];
+      else next[variantId] = qty;
       return next;
     });
   }
 
+  function countPayload() {
+    return catalog.map(({ variant }) => ({ variantId: variant.id, qty: Number(counts[variant.id] ?? 0) }));
+  }
+
+  function pricePayload() {
+    return catalog.map(({ variant }) => ({ variantId: variant.id, priceEgp: Number(prices[variant.id] ?? variant.priceEgp) }));
+  }
+
   async function checkout() {
-    if (!data?.settings.stockOpened) {
+    if (!data?.settings.stockOpened || !data.settings.sizesCounted) {
       setError("عدّي المخزون من تبويب الجرد قبل البيع.");
       setTab("stock");
       return;
@@ -199,7 +242,7 @@ export function CashierApp() {
           requestId,
           cashierLabel: cashier,
           paymentMethod: pay,
-          lines: lines.map((line) => ({ productId: line.product.id, qty: line.qty })),
+          lines: lines.map((line) => ({ variantId: line.variant.id, qty: line.qty })),
         }),
       });
       setCart({});
@@ -218,16 +261,17 @@ export function CashierApp() {
     setBusy(true);
     setError("");
     try {
-      await api("/api/stock/open", {
+      const sizesOnly = Boolean(data?.settings.stockOpened);
+      await api(sizesOnly ? "/api/stock/sizes" : "/api/stock/open", {
         method: "POST",
         body: JSON.stringify({
           cashierLabel: cashier,
           openingCashEgp: Number(openingCash),
-          counts: products.map((product) => ({ productId: product.id, qty: Number(counts[product.id] ?? 0) })),
-          prices: products.map((product) => ({ productId: product.id, priceEgp: Number(prices[product.id] ?? 0) })),
+          counts: countPayload(),
+          prices: pricePayload(),
         }),
       });
-      setNotice("الجرد اتسجل. كل الأجهزة هتشوف نفس الكميات.");
+      setNotice(sizesOnly ? "جرد المقاسات اتسجل. البيع فتح." : "الجرد اتسجل. كل الأجهزة هتشوف نفس الكميات.");
       setCounts({});
       setPrices({});
       await refresh();
@@ -247,7 +291,7 @@ export function CashierApp() {
         method: "POST",
         body: JSON.stringify({
           cashierLabel: cashier,
-          productId: Number(adjustId),
+          variantId: Number(adjustId),
           newQty: Number(adjustQty),
           note: adjustNote,
         }),
@@ -319,7 +363,7 @@ export function CashierApp() {
           cashierLabel: cashier,
           countedCashEgp: Number(countedCash),
           note: "",
-          counts: products.map((product) => ({ productId: product.id, qty: Number(counts[product.id] ?? 0) })),
+          counts: countPayload(),
         }),
       });
       const diff = result.cashDiffEgp;
@@ -364,18 +408,18 @@ export function CashierApp() {
     }
   }
 
-  async function savePrice(productId: number) {
+  async function savePrice(variantId: number) {
     setBusy(true);
     setError("");
     try {
       await api("/api/products/price", {
         method: "POST",
-        body: JSON.stringify({ productId, priceEgp: Number(priceDrafts[productId] ?? 0) }),
+        body: JSON.stringify({ variantId, priceEgp: Number(priceDrafts[variantId] ?? 0) }),
       });
       setNotice("السعر اتغير.");
       setPriceDrafts((current) => {
         const next = { ...current };
-        delete next[productId];
+        delete next[variantId];
         return next;
       });
       await refresh();
@@ -486,6 +530,8 @@ export function CashierApp() {
     );
   }
 
+  const pickingLive = picking ? products.find((product) => product.id === picking.id) ?? picking : null;
+
   return (
     <main className="shell">
       <header className="top">
@@ -505,8 +551,8 @@ export function CashierApp() {
       {data?.viewer.stage === "preview" ? (
         <div className="banner warn">دي معاينة. البيع والجرد مقفولين هنا علشان داتا الإيفينت تفضل نظيفة.</div>
       ) : null}
-      {!data?.settings.stockOpened ? (
-        <div className="banner warn">قبل البيع: عدّي الزجاجات واكتبي عهدة الكاش من تبويب الجرد.</div>
+      {!data?.settings.stockOpened || !data.settings.sizesCounted ? (
+        <div className="banner warn">قبل البيع: عدّي كل مقاس من تبويب الجرد، واكتبي عهدة الكاش لو الجرد لسه ما اتعملش.</div>
       ) : null}
       {error ? <div className="banner bad">{error}</div> : null}
       {notice ? <div className="banner ok">{notice}</div> : null}
@@ -540,11 +586,13 @@ export function CashierApp() {
                 <button
                   key={product.id}
                   className="product"
-                  disabled={!data?.settings.stockOpened || product.stock <= 0 || busy}
-                  onClick={() => add(product)}
+                  disabled={!data?.settings.stockOpened || !data.settings.sizesCounted || product.stock <= 0 || busy}
+                  onClick={() => chooseProduct(product)}
                 >
                   <strong>{product.nameAr}</strong>
-                  <span>{product.nameEn} · {egp(product.priceEgp)}</span>
+                  <span>
+                    {product.nameEn} · {product.variants.length > 1 ? `من ${egp(product.priceEgp)}` : egp(product.priceEgp)}
+                  </span>
                   <span className={`stock ${product.stock <= 2 ? "low" : ""}`}>
                     {product.stock <= 0 ? "خلص" : `متبقي ${product.stock}`}
                   </span>
@@ -554,19 +602,19 @@ export function CashierApp() {
           </div>
           <aside className="card cart">
             <h2>الفاتورة</h2>
-            {lines.length === 0 ? <p className="muted">اختاري العطور من القائمة.</p> : null}
+            {lines.length === 0 ? <p className="muted">اضغطي العطر، وبعدين اختاري المقاس.</p> : null}
             {lines.map((line) => (
-              <div className="line" key={line.product.id}>
+              <div className="line" key={line.variant.id}>
                 <div>
-                  <div>{line.product.nameAr}</div>
-                  <div className="muted">{egp(line.product.priceEgp)}</div>
+                  <div>{itemName(line.product, line.variant)}</div>
+                  <div className="muted">{egp(line.variant.priceEgp)}</div>
                 </div>
                 <div className="qty">
-                  <button onClick={() => changeQty(line.product.id, line.qty - 1)}>-</button>
+                  <button onClick={() => changeQty(line.variant.id, line.qty - 1)}>-</button>
                   <span>{line.qty}</span>
                   <button
-                    onClick={() => changeQty(line.product.id, line.qty + 1)}
-                    disabled={line.qty >= line.product.stock}
+                    onClick={() => changeQty(line.variant.id, line.qty + 1)}
+                    disabled={line.qty >= line.variant.stock}
                   >
                     +
                   </button>
@@ -600,11 +648,39 @@ export function CashierApp() {
         </div>
       ) : null}
 
+      {pickingLive ? (
+        <div className="sheet" onClick={() => setPicking(null)}>
+          <section className="card panel sheet-card" onClick={(event) => event.stopPropagation()}>
+            <h2>{pickingLive.nameAr}</h2>
+            <p className="muted">اختاري المقاس اللي العميل طلبه.</p>
+            <div className="sizes">
+              {pickingLive.variants.map((variant) => (
+                <button
+                  key={variant.id}
+                  className="size"
+                  disabled={variant.stock <= 0 || busy}
+                  onClick={() => addVariant(variant)}
+                >
+                  <strong>{variant.sizeLabel}</strong>
+                  <span>{egp(variant.priceEgp)}</span>
+                  <span className={variant.stock <= 2 ? "low" : ""}>
+                    {variant.stock <= 0 ? "خلص" : `متبقي ${variant.stock}`}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <button className="ghost wide" onClick={() => setPicking(null)}>
+              رجوع
+            </button>
+          </section>
+        </div>
+      ) : null}
+
       {tab === "stock" ? (
         <section className="card panel">
-          <h2>{data?.settings.stockOpened ? "المخزون الحالي" : "جرد بداية الإيفينت"}</h2>
+          <h2>{counting ? "جرد المقاسات" : "المخزون الحالي"}</h2>
           <p className="muted">
-            الأسعار الحالية من موقع زجل. عدّليها لو سعر الإيفينت مختلف. الكميات تبدأ من صفر لحد ما تعدّي الزجاجات.
+            كل مقاس له سعره وكميته. الكميات تبدأ من صفر لحد ما تعدّي الزجاجات والزيوت. أسعار البيع من القائمة، وتقدري تعدّليها من الأدمن.
           </p>
           {!data?.settings.stockOpened ? (
             <label className="field">
@@ -617,52 +693,52 @@ export function CashierApp() {
               <tr>
                 <th>الصنف</th>
                 <th>السعر</th>
-                <th>{data?.settings.stockOpened ? "المتبقي" : "الكمية"}</th>
+                <th>{counting ? "الكمية" : "المتبقي"}</th>
               </tr>
             </thead>
             <tbody>
-              {products.map((product) => (
-                <tr key={product.id}>
-                  <td>{product.nameAr}</td>
+              {catalog.map(({ product, variant }) => (
+                <tr key={variant.id}>
+                  <td>{itemName(product, variant)}</td>
                   <td>
-                    {data?.settings.stockOpened || !data?.viewer.admin ? (
-                      egp(product.priceEgp)
-                    ) : (
+                    {counting && data?.viewer.admin ? (
                       <input
-                        value={prices[product.id] ?? ""}
-                        onChange={(event) => setPrices((current) => ({ ...current, [product.id]: event.target.value }))}
+                        value={prices[variant.id] ?? ""}
+                        onChange={(event) => setPrices((current) => ({ ...current, [variant.id]: event.target.value }))}
                         inputMode="numeric"
                       />
+                    ) : (
+                      egp(variant.priceEgp)
                     )}
                   </td>
                   <td>
-                    {data?.settings.stockOpened ? (
-                      product.stock
-                    ) : (
+                    {counting ? (
                       <input
-                        value={counts[product.id] ?? "0"}
-                        onChange={(event) => setCounts((current) => ({ ...current, [product.id]: event.target.value }))}
+                        value={counts[variant.id] ?? "0"}
+                        onChange={(event) => setCounts((current) => ({ ...current, [variant.id]: event.target.value }))}
                         inputMode="numeric"
                       />
+                    ) : (
+                      variant.stock
                     )}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
-          {!data?.settings.stockOpened ? (
+          {counting ? (
             <button className="primary wide" disabled={busy || cashier.trim().length < 2} onClick={saveOpening}>
-              حفظ الجرد وفتح البيع
+              {data?.settings.stockOpened ? "حفظ جرد المقاسات وفتح البيع" : "حفظ الجرد وفتح البيع"}
             </button>
           ) : (
             <div>
               <h2>تسوية كمية</h2>
               <div className="field">
                 <select value={adjustId} onChange={(event) => setAdjustId(event.target.value ? Number(event.target.value) : "")}>
-                  <option value="">اختاري الصنف</option>
-                  {products.map((product) => (
-                    <option key={product.id} value={product.id}>
-                      {product.nameAr} · الحالي {product.stock}
+                  <option value="">اختاري المقاس</option>
+                  {catalog.map(({ product, variant }) => (
+                    <option key={variant.id} value={variant.id}>
+                      {itemName(product, variant)} · الحالي {variant.stock}
                     </option>
                   ))}
                 </select>
@@ -731,7 +807,7 @@ export function CashierApp() {
       {tab === "close" ? (
         <section className="card panel">
           <h2>إقفال اليوم</h2>
-          <p className="muted">عدّي الكاش والزجاجات، والنظام يقارن العدّ بالأرقام المسجلة.</p>
+          <p className="muted">عدّي الكاش وكل مقاس، والنظام يقارن العدّ بالأرقام المسجلة.</p>
           <label className="field">
             الكاش اللي اتعدّ في الدرج
             <input value={countedCash} onChange={(event) => setCountedCash(event.target.value)} inputMode="numeric" />
@@ -745,14 +821,14 @@ export function CashierApp() {
               </tr>
             </thead>
             <tbody>
-              {products.map((product) => (
-                <tr key={product.id}>
-                  <td>{product.nameAr}</td>
-                  <td>{product.stock}</td>
+              {catalog.map(({ product, variant }) => (
+                <tr key={variant.id}>
+                  <td>{itemName(product, variant)}</td>
+                  <td>{variant.stock}</td>
                   <td>
                     <input
-                      value={counts[product.id] ?? ""}
-                      onChange={(event) => setCounts((current) => ({ ...current, [product.id]: event.target.value }))}
+                      value={counts[variant.id] ?? ""}
+                      onChange={(event) => setCounts((current) => ({ ...current, [variant.id]: event.target.value }))}
                       inputMode="numeric"
                     />
                   </td>
@@ -840,20 +916,20 @@ export function CashierApp() {
                   </tr>
                 </thead>
                 <tbody>
-                  {products.map((product) => (
-                    <tr key={product.id}>
-                      <td>{product.nameAr}</td>
+                  {catalog.map(({ product, variant }) => (
+                    <tr key={variant.id}>
+                      <td>{itemName(product, variant)}</td>
                       <td>
                         <input
-                          value={priceDrafts[product.id] ?? String(product.priceEgp)}
+                          value={priceDrafts[variant.id] ?? String(variant.priceEgp)}
                           onChange={(event) =>
-                            setPriceDrafts((current) => ({ ...current, [product.id]: event.target.value }))
+                            setPriceDrafts((current) => ({ ...current, [variant.id]: event.target.value }))
                           }
                           inputMode="numeric"
                         />
                       </td>
                       <td>
-                        <button className="ghost" disabled={busy} onClick={() => savePrice(product.id)}>
+                        <button className="ghost" disabled={busy} onClick={() => savePrice(variant.id)}>
                           حفظ السعر
                         </button>
                       </td>
@@ -862,6 +938,7 @@ export function CashierApp() {
                 </tbody>
               </table>
               <h2>إضافة صنف</h2>
+              <p className="muted">العطر الجديد بيتضاف بمقاسات 3 و10 و20 و30 و50 مل بنفس السعر، والكمية بتتحط على 50 مل.</p>
               <label className="field">
                 الاسم العربي
                 <input value={newNameAr} onChange={(event) => setNewNameAr(event.target.value)} />

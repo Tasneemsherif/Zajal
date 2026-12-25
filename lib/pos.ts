@@ -2,6 +2,14 @@ import { sql, withTransaction, type Queryable } from "./db";
 
 export type PaymentMethod = "cash" | "instapay" | "card";
 
+export type Variant = {
+  id: number;
+  productId: number;
+  sizeLabel: string;
+  priceEgp: number;
+  stock: number;
+};
+
 export type Product = {
   id: number;
   slug: string;
@@ -10,9 +18,10 @@ export type Product = {
   priceEgp: number;
   stock: number;
   kind: "perfume" | "addon";
+  variants: Variant[];
 };
 
-export type SaleLineInput = { productId: number; qty: number };
+export type SaleLineInput = { variantId: number; qty: number };
 
 export class PosError extends Error {
   status: number;
@@ -32,21 +41,45 @@ type ProductRow = {
   kind: "perfume" | "addon";
 };
 
+type VariantRow = {
+  id: number;
+  product_id: number;
+  size_label: string;
+  price_egp: number;
+  stock: number;
+};
+
 type SettingsRow = {
   opening_cash_egp: number;
   stock_opened: boolean;
   prices_confirmed: boolean;
+  sizes_counted: boolean;
 };
 
-function mapProduct(row: ProductRow): Product {
+const PERFUME_SIZES = ["3 مل", "10 مل", "20 مل", "30 مل", "50 مل"];
+
+function mapVariant(row: VariantRow): Variant {
+  return {
+    id: row.id,
+    productId: row.product_id,
+    sizeLabel: row.size_label,
+    priceEgp: row.price_egp,
+    stock: row.stock,
+  };
+}
+
+function mapProduct(row: ProductRow, variants: Variant[]): Product {
+  const stock = variants.reduce((sum, variant) => sum + variant.stock, 0);
+  const priceEgp = variants.length ? Math.min(...variants.map((variant) => variant.priceEgp)) : row.price_egp;
   return {
     id: row.id,
     slug: row.slug,
     nameAr: row.name_ar,
     nameEn: row.name_en,
-    priceEgp: row.price_egp,
-    stock: row.stock,
+    priceEgp,
+    stock,
     kind: row.kind,
+    variants,
   };
 }
 
@@ -64,10 +97,53 @@ export function cleanLabel(value: unknown): string {
   return label;
 }
 
+async function syncProduct(tx: Queryable, productId: number) {
+  await tx.query(
+    `update products
+     set stock = coalesce((select sum(stock) from product_variants where product_id = $1), 0),
+         price_egp = coalesce((select min(price_egp) from product_variants where product_id = $1), price_egp)
+     where id = $1`,
+    [productId],
+  );
+}
+
+function readCounts(counts: unknown): Map<number, number> {
+  if (!Array.isArray(counts)) throw new PosError("عدّ المخزون الأول.");
+  const countById = new Map<number, number>();
+  for (const row of counts) {
+    if (!row || typeof row !== "object") throw new PosError("عدّ المخزون مش مفهوم.");
+    const variantId = asInt((row as { variantId: number }).variantId);
+    const qty = asInt((row as { qty: number }).qty);
+    if (variantId <= 0) throw new PosError("عدّ المخزون مش مفهوم.");
+    if (qty < 0 || qty > 100000) throw new PosError("كمية المخزون غير صحيحة.");
+    countById.set(variantId, qty);
+  }
+  return countById;
+}
+
+function readPrices(prices: unknown): Map<number, number> {
+  if (!Array.isArray(prices)) throw new PosError("الأسعار مش مفهومة.");
+  const priceById = new Map<number, number>();
+  for (const row of prices) {
+    if (!row || typeof row !== "object") throw new PosError("الأسعار مش مفهومة.");
+    const variantId = asInt((row as { variantId: number }).variantId);
+    const price = asInt((row as { priceEgp: number }).priceEgp);
+    if (variantId <= 0) throw new PosError("الأسعار مش مفهومة.");
+    if (price < 0 || price > 100000) throw new PosError("السعر غير صحيح.");
+    priceById.set(variantId, price);
+  }
+  return priceById;
+}
+
 export async function snapshot() {
-  const [products, settings, totals, recent] = await Promise.all([
+  const [products, variants, settings, totals, recent] = await Promise.all([
     sql<ProductRow>("select id, slug, name_ar, name_en, price_egp, stock, kind from products order by sort_order"),
-    sql<SettingsRow>("select opening_cash_egp, stock_opened, prices_confirmed from event_settings where id = 1"),
+    sql<VariantRow>(
+      "select id, product_id, size_label, price_egp, stock from product_variants order by product_id, sort_order, id",
+    ),
+    sql<SettingsRow>(
+      "select opening_cash_egp, stock_opened, prices_confirmed, sizes_counted from event_settings where id = 1",
+    ),
     sql<{
       payment_method: PaymentMethod;
       status: string;
@@ -90,6 +166,13 @@ export async function snapshot() {
     ),
   ]);
 
+  const variantsByProduct = new Map<number, Variant[]>();
+  for (const row of variants) {
+    const list = variantsByProduct.get(row.product_id) ?? [];
+    list.push(mapVariant(row));
+    variantsByProduct.set(row.product_id, list);
+  }
+
   const paid = { cash: 0, instapay: 0, card: 0, count: 0 };
   const returned = { cash: 0, instapay: 0, card: 0, count: 0 };
   for (const row of totals) {
@@ -103,11 +186,12 @@ export async function snapshot() {
   const expectedCash = openingCash + paid.cash;
 
   return {
-    products: products.map(mapProduct),
+    products: products.map((row) => mapProduct(row, variantsByProduct.get(row.id) ?? [])),
     settings: {
       openingCashEgp: openingCash,
       stockOpened: settings[0]?.stock_opened ?? false,
       pricesConfirmed: settings[0]?.prices_confirmed ?? false,
+      sizesCounted: settings[0]?.sizes_counted ?? false,
     },
     money: {
       openingCashEgp: openingCash,
@@ -141,12 +225,15 @@ export async function saleDetails(saleId: number) {
   const lines = await sql<{
     product_id: number;
     name_ar: string;
+    size_label: string | null;
     qty: number;
     unit_price_egp: number;
     line_total_egp: number;
   }>(
-    `select l.product_id, p.name_ar, l.qty, l.unit_price_egp, l.line_total_egp
-     from sale_lines l join products p on p.id = l.product_id
+    `select l.product_id, p.name_ar, v.size_label, l.qty, l.unit_price_egp, l.line_total_egp
+     from sale_lines l
+     join products p on p.id = l.product_id
+     left join product_variants v on v.id = l.variant_id
      where l.sale_id = $1 order by l.id`,
     [saleId],
   );
@@ -160,12 +247,12 @@ function normalizeLines(lines: unknown): SaleLineInput[] {
   const merged = new Map<number, number>();
   for (const line of lines) {
     if (!line || typeof line !== "object") throw new PosError("سطر البيع مش مفهوم.");
-    const productId = asInt((line as SaleLineInput).productId);
+    const variantId = asInt((line as SaleLineInput).variantId);
     const qty = asInt((line as SaleLineInput).qty);
-    if (productId <= 0 || qty <= 0 || qty > 50) throw new PosError("الكمية لازم تكون بين 1 و 50.");
-    merged.set(productId, (merged.get(productId) ?? 0) + qty);
+    if (variantId <= 0 || qty <= 0 || qty > 50) throw new PosError("الكمية لازم تكون بين 1 و 50.");
+    merged.set(variantId, (merged.get(variantId) ?? 0) + qty);
   }
-  return [...merged.entries()].map(([productId, qty]) => ({ productId, qty }));
+  return [...merged.entries()].map(([variantId, qty]) => ({ variantId, qty }));
 }
 
 export async function createSale(input: {
@@ -191,29 +278,33 @@ export async function createSale(input: {
     }
 
     const settings = await tx.query<SettingsRow>(
-      "select opening_cash_egp, stock_opened, prices_confirmed from event_settings where id = 1 for update",
+      "select opening_cash_egp, stock_opened, prices_confirmed, sizes_counted from event_settings where id = 1 for update",
     );
-    if (!settings.rows[0]?.stock_opened) {
+    if (!settings.rows[0]?.stock_opened || !settings.rows[0]?.sizes_counted) {
       throw new PosError("عدّي المخزون الأول قبل أي بيع.", 409);
     }
 
-    const ids = lines.map((line) => line.productId).sort((a, b) => a - b);
-    const locked = await tx.query<ProductRow>(
-      `select id, slug, name_ar, name_en, price_egp, stock, kind
-       from products where id = any($1::int[]) order by id for update`,
+    const ids = lines.map((line) => line.variantId).sort((a, b) => a - b);
+    const locked = await tx.query<VariantRow & { name_ar: string }>(
+      `select v.id, v.product_id, v.size_label, v.price_egp, v.stock, p.name_ar
+       from product_variants v
+       join products p on p.id = v.product_id
+       where v.id = any($1::int[])
+       order by v.id
+       for update`,
       [ids],
     );
-    if (locked.rows.length !== ids.length) throw new PosError("في صنف مش موجود.");
+    if (locked.rows.length !== ids.length) throw new PosError("في مقاس مش موجود.");
 
     const byId = new Map(locked.rows.map((row) => [row.id, row]));
     let total = 0;
     for (const line of lines) {
-      const product = byId.get(line.productId);
-      if (!product) throw new PosError("في صنف مش موجود.");
-      if (product.stock < line.qty) {
-        throw new PosError(`${product.name_ar}: المتاح ${product.stock} فقط.`, 409);
+      const variant = byId.get(line.variantId);
+      if (!variant) throw new PosError("في مقاس مش موجود.");
+      if (variant.stock < line.qty) {
+        throw new PosError(`${variant.name_ar} ${variant.size_label}: المتاح ${variant.stock} فقط.`, 409);
       }
-      total += product.price_egp * line.qty;
+      total += variant.price_egp * line.qty;
     }
 
     const sale = await tx.query<{ id: number }>(
@@ -223,26 +314,29 @@ export async function createSale(input: {
     );
     const saleId = sale.rows[0].id;
 
+    const touched = new Set<number>();
     for (const line of lines) {
-      const product = byId.get(line.productId)!;
+      const variant = byId.get(line.variantId)!;
       const updated = await tx.query<{ stock: number }>(
-        `update products set stock = stock - $2 where id = $1 and stock >= $2 returning stock`,
-        [product.id, line.qty],
+        `update product_variants set stock = stock - $2 where id = $1 and stock >= $2 returning stock`,
+        [variant.id, line.qty],
       );
       if (!updated.rows[0]) {
-        throw new PosError(`${product.name_ar}: الكمية خلصت قبل ما البيع يتسجل.`, 409);
+        throw new PosError(`${variant.name_ar} ${variant.size_label}: الكمية خلصت قبل ما البيع يتسجل.`, 409);
       }
       await tx.query(
-        `insert into sale_lines (sale_id, product_id, qty, unit_price_egp, line_total_egp)
-         values ($1, $2, $3, $4, $5)`,
-        [saleId, product.id, line.qty, product.price_egp, product.price_egp * line.qty],
+        `insert into sale_lines (sale_id, product_id, variant_id, qty, unit_price_egp, line_total_egp)
+         values ($1, $2, $3, $4, $5, $6)`,
+        [saleId, variant.product_id, variant.id, line.qty, variant.price_egp, variant.price_egp * line.qty],
       );
       await tx.query(
-        `insert into stock_movements (product_id, delta, reason, sale_id, actor_label)
-         values ($1, $2, 'sale', $3, $4)`,
-        [product.id, -line.qty, saleId, cashierLabel],
+        `insert into stock_movements (product_id, variant_id, delta, reason, sale_id, actor_label)
+         values ($1, $2, $3, 'sale', $4, $5)`,
+        [variant.product_id, variant.id, -line.qty, saleId, cashierLabel],
       );
+      touched.add(variant.product_id);
     }
+    for (const productId of touched) await syncProduct(tx, productId);
 
     return { saleId, replayed: false, totalEgp: total };
   });
@@ -261,21 +355,37 @@ export async function returnSale(saleId: number, cashierLabel: unknown) {
     if (!sale) throw new PosError("الفاتورة مش موجودة.", 404);
     if (sale.status === "returned") throw new PosError("الفاتورة دي مترجعة قبل كده.", 409);
 
-    const lines = await tx.query<{ product_id: number; qty: number }>(
-      "select product_id, qty from sale_lines where sale_id = $1 order by product_id",
+    const lines = await tx.query<{ product_id: number; variant_id: number | null; qty: number }>(
+      "select product_id, variant_id, qty from sale_lines where sale_id = $1 order by product_id, variant_id",
       [saleId],
     );
-    const ids = lines.rows.map((line) => line.product_id);
-    await tx.query("select id from products where id = any($1::int[]) order by id for update", [ids]);
 
+    const touched = new Set<number>();
     for (const line of lines.rows) {
-      await tx.query("update products set stock = stock + $2 where id = $1", [line.product_id, line.qty]);
+      let variantId = line.variant_id;
+      if (!variantId) {
+        const fallback = await tx.query<{ id: number }>(
+          `select id from product_variants
+           where product_id = $1
+           order by case when size_label = '50 مل' then 0 else 1 end, sort_order, id
+           limit 1
+           for update`,
+          [line.product_id],
+        );
+        variantId = fallback.rows[0]?.id ?? null;
+      } else {
+        await tx.query("select id from product_variants where id = $1 for update", [variantId]);
+      }
+      if (!variantId) throw new PosError("مقاس الفاتورة مش موجود.");
+      await tx.query("update product_variants set stock = stock + $2 where id = $1", [variantId, line.qty]);
       await tx.query(
-        `insert into stock_movements (product_id, delta, reason, sale_id, actor_label)
-         values ($1, $2, 'return', $3, $4)`,
-        [line.product_id, line.qty, saleId, label],
+        `insert into stock_movements (product_id, variant_id, delta, reason, sale_id, actor_label)
+         values ($1, $2, $3, 'return', $4, $5)`,
+        [line.product_id, variantId, line.qty, saleId, label],
       );
+      touched.add(line.product_id);
     }
+    for (const productId of touched) await syncProduct(tx, productId);
 
     await tx.query("update sales set status = 'returned', returned_at = now() where id = $1", [saleId]);
     return { saleId };
@@ -285,6 +395,58 @@ export async function returnSale(saleId: number, cashierLabel: unknown) {
 async function salesExist(tx: Queryable): Promise<boolean> {
   const rows = await tx.query<{ n: string }>("select count(*)::text as n from sales");
   return Number(rows.rows[0]?.n ?? 0) > 0;
+}
+
+async function variantSalesExist(tx: Queryable): Promise<boolean> {
+  const rows = await tx.query<{ n: string }>(
+    "select count(*)::text as n from sale_lines where variant_id is not null",
+  );
+  return Number(rows.rows[0]?.n ?? 0) > 0;
+}
+
+async function applyCounts(
+  tx: Queryable,
+  label: string,
+  counts: Map<number, number>,
+  prices: Map<number, number> | null,
+  reason: "opening" | "adjust",
+  note: string,
+) {
+  const variants = await tx.query<VariantRow & { name_ar: string }>(
+    `select v.id, v.product_id, v.size_label, v.price_egp, v.stock, p.name_ar
+     from product_variants v
+     join products p on p.id = v.product_id
+     order by v.id
+     for update`,
+  );
+  const touched = new Set<number>();
+  for (const variant of variants.rows) {
+    if (!counts.has(variant.id)) {
+      throw new PosError(`ناقص عدّ ${variant.name_ar} ${variant.size_label}.`);
+    }
+    if (prices && !prices.has(variant.id)) {
+      throw new PosError(`ناقص سعر ${variant.name_ar} ${variant.size_label}.`);
+    }
+    const qty = counts.get(variant.id)!;
+    const price = prices ? prices.get(variant.id)! : variant.price_egp;
+    const delta = qty - variant.stock;
+    if (delta !== 0 || price !== variant.price_egp) {
+      await tx.query("update product_variants set stock = $2, price_egp = $3 where id = $1", [
+        variant.id,
+        qty,
+        price,
+      ]);
+    }
+    if (delta !== 0) {
+      await tx.query(
+        `insert into stock_movements (product_id, variant_id, delta, reason, note, actor_label)
+         values ($1, $2, $3, $4, $5, $6)`,
+        [variant.product_id, variant.id, delta, reason, note, label],
+      );
+    }
+    touched.add(variant.product_id);
+  }
+  for (const productId of touched) await syncProduct(tx, productId);
 }
 
 export async function openStock(input: {
@@ -297,58 +459,55 @@ export async function openStock(input: {
   const label = cleanLabel(input.cashierLabel);
   const openingCash = asInt(input.openingCashEgp);
   if (openingCash < 0 || openingCash > 1_000_000) throw new PosError("عهدة الكاشير غير صحيحة.");
-  const counts = input.counts;
-  const prices = input.prices;
-  if (!Array.isArray(counts) || !Array.isArray(prices)) {
-    throw new PosError("عدّ المخزون والأسعار الأول.");
-  }
+  const counts = readCounts(input.counts);
+  const prices = input.allowPriceChange ? readPrices(input.prices) : null;
 
   return withTransaction(async (tx) => {
     await tx.query("select id from event_settings where id = 1 for update");
+    const settings = await tx.query<SettingsRow>(
+      "select opening_cash_egp, stock_opened, prices_confirmed, sizes_counted from event_settings where id = 1",
+    );
+    if (settings.rows[0]?.stock_opened) {
+      throw new PosError("الجرد اتعمل قبل كده. عدّي المقاسات من خانة جرد المقاسات.", 409);
+    }
     if (await salesExist(tx)) {
       throw new PosError("البيع بدأ. عدّلي الكمية من تسوية المخزون.", 409);
     }
 
-    const products = await tx.query<ProductRow>(
-      "select id, slug, name_ar, name_en, price_egp, stock, kind from products order by id for update",
-    );
-    const countById = new Map<number, number>();
-    const priceById = new Map<number, number>();
-    for (const row of counts) {
-      if (!row || typeof row !== "object") throw new PosError("عدّ المخزون مش مفهوم.");
-      const productId = asInt((row as { productId: number }).productId);
-      const qty = asInt((row as { qty: number }).qty);
-      if (qty < 0 || qty > 100000) throw new PosError("كمية المخزون غير صحيحة.");
-      countById.set(productId, qty);
-    }
-    for (const row of prices) {
-      if (!row || typeof row !== "object") throw new PosError("الأسعار مش مفهومة.");
-      const productId = asInt((row as { productId: number }).productId);
-      const price = asInt((row as { priceEgp: number }).priceEgp);
-      if (price < 0 || price > 100000) throw new PosError("السعر غير صحيح.");
-      priceById.set(productId, price);
-    }
-
-    for (const product of products.rows) {
-      if (!countById.has(product.id) || !priceById.has(product.id)) {
-        throw new PosError(`ناقص عدّ أو سعر ${product.name_ar}.`);
-      }
-      const qty = countById.get(product.id)!;
-      const price = input.allowPriceChange ? priceById.get(product.id)! : product.price_egp;
-      await tx.query("update products set stock = $2, price_egp = $3 where id = $1", [product.id, qty, price]);
-      await tx.query(
-        `insert into stock_movements (product_id, delta, reason, note, actor_label)
-         values ($1, $2, 'opening', 'جرد بداية الإيفينت', $3)`,
-        [product.id, qty - product.stock, label],
-      );
-    }
-
+    await applyCounts(tx, label, counts, prices, "opening", "جرد بداية الإيفينت");
     await tx.query(
       `update event_settings
-       set opening_cash_egp = $1, stock_opened = true, prices_confirmed = true, updated_at = now()
+       set opening_cash_egp = $1, stock_opened = true, prices_confirmed = true, sizes_counted = true, updated_at = now()
        where id = 1`,
       [openingCash],
     );
+    return { ok: true };
+  });
+}
+
+export async function countSizes(input: {
+  cashierLabel: unknown;
+  counts: unknown;
+  prices: unknown;
+  allowPriceChange?: boolean;
+}) {
+  const label = cleanLabel(input.cashierLabel);
+  const counts = readCounts(input.counts);
+  const prices = input.allowPriceChange ? readPrices(input.prices) : null;
+
+  return withTransaction(async (tx) => {
+    await tx.query("select id from event_settings where id = 1 for update");
+    const settings = await tx.query<SettingsRow>(
+      "select opening_cash_egp, stock_opened, prices_confirmed, sizes_counted from event_settings where id = 1",
+    );
+    if (!settings.rows[0]?.stock_opened) throw new PosError("اعملي جرد البداية الأول.", 409);
+    if (settings.rows[0]?.sizes_counted) throw new PosError("جرد المقاسات اتسجل. عدّلي الكمية من التسوية.", 409);
+    if (await variantSalesExist(tx)) {
+      throw new PosError("البيع بالمقاسات بدأ. عدّلي الكمية من تسوية المخزون.", 409);
+    }
+
+    await applyCounts(tx, label, counts, prices, "opening", "جرد مقاسات الإيفينت");
+    await tx.query("update event_settings set sizes_counted = true, updated_at = now() where id = 1");
     return { ok: true };
   });
 }
@@ -368,17 +527,21 @@ function slugFrom(nameEn: string): string {
   return slug || "item";
 }
 
-export async function updatePrice(input: { productId: unknown; priceEgp: unknown }) {
-  const productId = asInt(input.productId);
+export async function updatePrice(input: { variantId: unknown; priceEgp: unknown }) {
+  const variantId = asInt(input.variantId);
   const price = asInt(input.priceEgp);
-  if (productId <= 0) throw new PosError("الصنف مش موجود.", 404);
+  if (variantId <= 0) throw new PosError("المقاس مش موجود.", 404);
   if (price < 0 || price > 100000) throw new PosError("السعر غير صحيح.");
-  const rows = await sql<{ id: number }>(
-    "update products set price_egp = $2 where id = $1 returning id",
-    [productId, price],
-  );
-  if (!rows[0]) throw new PosError("الصنف مش موجود.", 404);
-  return { ok: true, priceEgp: price };
+  return withTransaction(async (tx) => {
+    const rows = await tx.query<{ product_id: number }>(
+      "update product_variants set price_egp = $2 where id = $1 returning product_id",
+      [variantId, price],
+    );
+    const productId = rows.rows[0]?.product_id;
+    if (!productId) throw new PosError("المقاس مش موجود.", 404);
+    await syncProduct(tx, productId);
+    return { ok: true, priceEgp: price };
+  });
 }
 
 export async function addProduct(input: {
@@ -418,25 +581,39 @@ export async function addProduct(input: {
       [slug, nameAr, nameEn, price, stock, kind, order.rows[0]?.n ?? 1],
     );
     const product = inserted.rows[0];
-    if (stock > 0) {
-      await tx.query(
-        `insert into stock_movements (product_id, delta, reason, note, actor_label)
-         values ($1, $2, 'adjust', 'إضافة صنف جديد', $3)`,
-        [product.id, stock, label],
+    const sizes = kind === "perfume" ? PERFUME_SIZES : ["قطعة"];
+    const variants: Variant[] = [];
+    for (const [index, sizeLabel] of sizes.entries()) {
+      const qty = kind === "perfume" ? (sizeLabel === "50 مل" ? stock : 0) : stock;
+      const created = await tx.query<VariantRow>(
+        `insert into product_variants (product_id, size_label, price_egp, stock, sort_order)
+         values ($1, $2, $3, $4, $5)
+         returning id, product_id, size_label, price_egp, stock`,
+        [product.id, sizeLabel, price, qty, index + 1],
       );
+      const variant = created.rows[0];
+      variants.push(mapVariant(variant));
+      if (qty > 0) {
+        await tx.query(
+          `insert into stock_movements (product_id, variant_id, delta, reason, note, actor_label)
+           values ($1, $2, $3, 'adjust', 'إضافة صنف جديد', $4)`,
+          [product.id, variant.id, qty, label],
+        );
+      }
     }
-    return mapProduct(product);
+    await syncProduct(tx, product.id);
+    return mapProduct({ ...product, stock, price_egp: price }, variants);
   });
 }
 
 export async function adjustStock(input: {
   cashierLabel: unknown;
-  productId: unknown;
+  variantId: unknown;
   newQty: unknown;
   note: unknown;
 }) {
   const label = cleanLabel(input.cashierLabel);
-  const productId = asInt(input.productId);
+  const variantId = asInt(input.variantId);
   const newQty = asInt(input.newQty);
   const note = typeof input.note === "string" ? input.note.trim().slice(0, 160) : "";
   if (newQty < 0 || newQty > 100000) throw new PosError("الكمية الجديدة غير صحيحة.");
@@ -444,23 +621,26 @@ export async function adjustStock(input: {
 
   return withTransaction(async (tx) => {
     const settings = await tx.query<SettingsRow>(
-      "select stock_opened from event_settings where id = 1 for update",
+      "select stock_opened, sizes_counted from event_settings where id = 1 for update",
     );
-    if (!settings.rows[0]?.stock_opened) throw new PosError("اعملي جرد البداية الأول.", 409);
-    const products = await tx.query<ProductRow>(
-      "select id, name_ar, stock from products where id = $1 for update",
-      [productId],
+    if (!settings.rows[0]?.stock_opened || !settings.rows[0]?.sizes_counted) {
+      throw new PosError("اعملي جرد المقاسات الأول.", 409);
+    }
+    const variants = await tx.query<VariantRow>(
+      "select id, product_id, size_label, price_egp, stock from product_variants where id = $1 for update",
+      [variantId],
     );
-    const product = products.rows[0];
-    if (!product) throw new PosError("الصنف مش موجود.", 404);
-    const delta = newQty - product.stock;
+    const variant = variants.rows[0];
+    if (!variant) throw new PosError("المقاس مش موجود.", 404);
+    const delta = newQty - variant.stock;
     if (delta === 0) return { ok: true, delta: 0 };
-    await tx.query("update products set stock = $2 where id = $1", [productId, newQty]);
+    await tx.query("update product_variants set stock = $2 where id = $1", [variantId, newQty]);
     await tx.query(
-      `insert into stock_movements (product_id, delta, reason, note, actor_label)
-       values ($1, $2, 'adjust', $3, $4)`,
-      [productId, delta, note, label],
+      `insert into stock_movements (product_id, variant_id, delta, reason, note, actor_label)
+       values ($1, $2, $3, 'adjust', $4, $5)`,
+      [variant.product_id, variantId, delta, note, label],
     );
+    await syncProduct(tx, variant.product_id);
     return { ok: true, delta };
   });
 }
@@ -475,8 +655,7 @@ export async function saveCloseCount(input: {
   const countedCash = asInt(input.countedCashEgp);
   if (countedCash < 0 || countedCash > 10_000_000) throw new PosError("عدّ الكاش غير صحيح.");
   const note = typeof input.note === "string" ? input.note.trim().slice(0, 200) : "";
-  const counts = input.counts;
-  if (!Array.isArray(counts)) throw new PosError("عدّ الزجاجات الأول.");
+  const counts = readCounts(input.counts);
 
   const current = await snapshot();
   return withTransaction(async (tx) => {
@@ -485,19 +664,16 @@ export async function saveCloseCount(input: {
        values ($1, $2, $3, $4)`,
       [countedCash, current.money.expectedCashEgp, note, label],
     );
-    const products = await tx.query<ProductRow>("select id, stock from products order by id for update");
-    const byId = new Map<number, number>();
-    for (const row of counts) {
-      if (!row || typeof row !== "object") throw new PosError("عدّ المخزون مش مفهوم.");
-      byId.set(asInt((row as { productId: number }).productId), asInt((row as { qty: number }).qty));
-    }
-    for (const product of products.rows) {
-      const counted = byId.get(product.id);
-      if (counted === undefined || counted < 0) throw new PosError("عدّ كل الأصناف قبل الإقفال.");
+    const variants = await tx.query<VariantRow>(
+      "select id, product_id, size_label, price_egp, stock from product_variants order by id for update",
+    );
+    for (const variant of variants.rows) {
+      const counted = counts.get(variant.id);
+      if (counted === undefined || counted < 0) throw new PosError("عدّ كل المقاسات قبل الإقفال.");
       await tx.query(
-        `insert into stock_counts (product_id, counted_qty, system_qty, actor_label)
-         values ($1, $2, $3, $4)`,
-        [product.id, counted, product.stock, label],
+        `insert into stock_counts (product_id, variant_id, counted_qty, system_qty, actor_label)
+         values ($1, $2, $3, $4, $5)`,
+        [variant.product_id, variant.id, counted, variant.stock, label],
       );
     }
     return {
