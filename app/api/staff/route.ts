@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 async function owner(request: Request) {
   const viewer = await requireTill(request);
   if (viewer instanceof Response) return viewer;
-  const denied = requireOwner(viewer.role);
+  const denied = requireOwner(viewer.via === "identity" ? viewer.role : "cashier");
   if (denied) return denied;
   return viewer;
 }
