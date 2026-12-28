@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { DailySales } from "./daily-sales";
+import { egp, payLabel } from "./format";
 
 type Variant = {
   id: number;
@@ -50,13 +52,7 @@ type Snapshot = {
   updatedAt: string;
 };
 
-type Tab = "sell" | "stock" | "money" | "close" | "staff" | "admin";
-
-const payLabel = { cash: "كاش", instapay: "إنستاباي", card: "كارت" } as const;
-
-function egp(value: number) {
-  return `${value.toLocaleString("ar-EG")} ج.م`;
-}
+type Tab = "sell" | "stock" | "money" | "daily" | "close" | "staff" | "admin";
 
 function itemName(product: Product, variant: Variant) {
   return variant.sizeLabel === "قطعة" ? product.nameAr : `${product.nameAr} · ${variant.sizeLabel}`;
@@ -564,6 +560,7 @@ export function CashierApp() {
             ["sell", "البيع"],
             ["stock", "الجرد والمخزون"],
             ["money", "الفواتير والفلوس"],
+            ["daily", "المبيعات باليوم"],
             ["close", "إقفال اليوم"],
             ...(data?.viewer.role === "owner" && data.viewer.via === "identity" ? [["staff", "فريق الكاشير"] as const] : []),
             ["admin", "الأدمن"],
@@ -803,6 +800,8 @@ export function CashierApp() {
           </div>
         </section>
       ) : null}
+
+      {tab === "daily" ? <DailySales /> : null}
 
       {tab === "close" ? (
         <section className="card panel">
