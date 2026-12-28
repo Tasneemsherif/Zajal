@@ -214,6 +214,69 @@ export async function snapshot() {
   };
 }
 
+const cairoDay = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Africa/Cairo",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+const cairoHour = new Intl.DateTimeFormat("en-GB", { timeZone: "Africa/Cairo", hour: "2-digit", hourCycle: "h23" });
+
+export async function dailySales() {
+  const [sales, lines] = await Promise.all([
+    sql<{
+      id: number;
+      cashier_label: string;
+      payment_method: PaymentMethod;
+      total_egp: number;
+      status: "paid" | "returned";
+      created_at: string | Date;
+      returned_at: string | Date | null;
+    }>(
+      `select id, cashier_label, payment_method, total_egp, status, created_at, returned_at
+       from sales order by created_at desc, id desc`,
+    ),
+    sql<{ sale_id: number; name_ar: string; size_label: string | null; qty: number; line_total_egp: number }>(
+      `select l.sale_id, p.name_ar, v.size_label, l.qty, l.line_total_egp
+       from sale_lines l
+       join products p on p.id = l.product_id
+       left join product_variants v on v.id = l.variant_id
+       order by l.id`,
+    ),
+  ]);
+
+  const itemsBySale = new Map<number, { name: string; size: string | null; qty: number; totalEgp: number }[]>();
+  for (const line of lines) {
+    const list = itemsBySale.get(line.sale_id) ?? [];
+    list.push({
+      name: line.name_ar,
+      size: line.size_label === "قطعة" ? null : line.size_label,
+      qty: Number(line.qty),
+      totalEgp: Number(line.line_total_egp),
+    });
+    itemsBySale.set(line.sale_id, list);
+  }
+
+  return {
+    sales: sales.map((sale) => {
+      const created = new Date(sale.created_at);
+      return {
+        id: sale.id,
+        day: cairoDay.format(created),
+        hour: Number(cairoHour.format(created)),
+        createdAt: created.toISOString(),
+        returnedAt: sale.returned_at ? new Date(sale.returned_at).toISOString() : null,
+        cashierLabel: sale.cashier_label,
+        paymentMethod: sale.payment_method,
+        totalEgp: Number(sale.total_egp),
+        status: sale.status,
+        items: itemsBySale.get(sale.id) ?? [],
+      };
+    }),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 export async function saleDetails(saleId: number) {
   const sales = await sql<{
     id: number;
